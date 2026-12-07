@@ -23,8 +23,12 @@ text. Strut writes the graph.
 | `workflows/check.yaml` | Every 15 minutes (`schedules:` in `strut.yaml`): `pending`, then `ingest` on each repository it names |
 | `workflows/ingest.yaml` | One repository, brought up to its head. Its `params` say which paths are left out and the largest file parsed |
 | `workflows/forget.yaml` | Started when a `Repository` is deleted (`on:` in `strut.yaml`): its index goes with it |
-| `steps/pending.ts`, `ingest.ts`, `forget.ts` | The three steps |
-| `steps/_graph.ts` | What they share: the types and links kept, and a pass |
+| `workflows/describe.yaml` | Writes a description for each file and for what is in it, with a model. Run by a person, for one repository; on no schedule yet (below) |
+| `concepts/Code Index.md` | The `Code Index` page: what the index holds and how to get from a node to its code, for a person or an agent |
+| `concepts/Code Descriptions.md` | The `Code Descriptions` page, under it: what the model is told a good description is. Change the page to change what is written |
+| `steps/pending.ts`, `ingest.ts`, `forget.ts` | The index's three steps |
+| `steps/prompts.ts`, `descriptions.ts` | `describe`'s two: what to ask the model, and writing what it answered |
+| `steps/_graph.ts`, `_describe.ts` | What they share: the types and links kept and a pass; a file cut into prompts and an answer read |
 
 ## The types
 
@@ -48,8 +52,12 @@ function or a test `CALLS` functions, requests and endpoints; an endpoint's
 `HANDLER` is a function; a class `IMPLEMENTS` a trait; a page `RENDERS`
 components.
 
-Nothing is embedded yet: nodes are found by name and path. Descriptions,
-and vectors for them, are the next piece.
+A file, function, class, data type, endpoint and page may have a
+`description`, written by `describe`. A file, class, data type, endpoint
+and page are embedded, so they are found by meaning. A function is not: a
+repository has too many for a vector each. It is found by its name, by
+words in its description, and from its file and what calls it. A request
+and a test have no description.
 
 ## Reading the code a node points at
 
@@ -81,6 +89,32 @@ node. A pass over an unchanged commit writes nothing.
 A pass that fails is recorded on `CodeIndex` (`failed`, `problem`) and is
 not tried again until the repository's head moves.
 
+## Descriptions
+
+`describe` takes one repository and writes a description for whatever in
+its index has none, or has changed since its description was written
+(`described` on a node is the `hash` its description is of):
+
+1. `prompts` takes up to `max_files` files with something stale in them,
+   reads each at the indexed commit and writes one prompt for it: the
+   `Code Descriptions` page, the file with its lines numbered, and each
+   stale thing by number. A file over 60,000 characters is several prompts,
+   cut at line ends; nothing is cut off.
+2. Strut's `llm` step makes one call for each prompt, four at a time. The
+   call is the workflow's own step, so a run shows each one and what it
+   cost. A call that fails twice is logged and left out.
+3. `descriptions` writes each answer onto its node.
+
+One run describes up to 100 files and says how many are `left`. `params`
+in the workflow set the model (`sonnet`) and that number, and
+`maxRunCostUsd` in `strut.yaml` caps a run at $5.
+
+It is on no schedule: a first pass over a large repository is real money,
+so a person starts it. Measured on this repository's own five source
+files (56 KB), the pass cost $0.15 with `sonnet` and $0.11 with `haiku`,
+about $2.60 and $1.90 for a megabyte of source. After the first pass a
+commit costs what it changed.
+
 ## What it needs
 
 - **`Repository` nodes**, with `url` and `head`. stadeum/code keeps them;
@@ -90,6 +124,7 @@ not tried again until the repository's head moves.
   so strut reports it when it is missing, and `check` then indexes nothing
   and says why.
 - **A graph**: Neo4j or a LadybugDB file.
+- **A model**, for `describe` only: whichever strut's `llm` step reaches.
 
 ## Tests
 
@@ -98,6 +133,8 @@ STRUT_DIR=../strut STAKGRAPH_BIN=/path/to/stakgraph npm test
 ```
 
 `package.test.ts` installs the package from this directory into a strut
-started in the same process, on a LadybugDB file, and indexes a small
-repository on this machine through two commits. Without a stakgraph that has
-`graph`, those tests skip themselves and the planning tests still run.
+started in the same process, on a LadybugDB file, and indexes and describes
+a small repository on this machine through two commits. The model is stood
+in for: it records each prompt and answers every number it was asked.
+Without a stakgraph that has `graph`, those tests skip themselves and the
+planning tests still run.

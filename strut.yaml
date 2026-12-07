@@ -1,5 +1,5 @@
 package: stadeum/code-graph
-version: 0.1.0
+version: 0.2.0
 description: An index of the code in your repositories, kept up to date with every commit, so agents can find a function, a file or an endpoint and what calls it.
 requires:
   # The parser: stakgraph's CLI (stakwork/stakgraph), with its `graph`
@@ -13,3 +13,6 @@ on:
   # A repository that left the box takes its index with it.
   - deleted: Repository
     workflow: forget
+# The most one run of `describe` may spend on its model, in dollars.
+maxRunCostUsd:
+  describe: 5

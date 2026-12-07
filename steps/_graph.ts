@@ -32,12 +32,12 @@ import { createHash } from "node:crypto";
 export const REPOSITORY = "Repository";
 export const INDEX = "CodeIndex";
 export const FILE = "CodeFile";
-const FUNCTION = "CodeFunction";
-const CLASS = "CodeClass";
-const DATA_MODEL = "CodeDataModel";
-const ENDPOINT = "CodeEndpoint";
+export const FUNCTION = "CodeFunction";
+export const CLASS = "CodeClass";
+export const DATA_MODEL = "CodeDataModel";
+export const ENDPOINT = "CodeEndpoint";
 const REQUEST = "CodeRequest";
-const PAGE = "CodePage";
+export const PAGE = "CodePage";
 const TEST = "CodeTest";
 
 /** The parser's node types that are kept, and the graph type each becomes.
@@ -107,7 +107,7 @@ export interface Ctx {
   registry?: Record<string, StepDef | undefined>;
   services?: {
     shell?: (req: { cmd: string; args?: string[]; cwd: string; env?: Record<string, string>; timeoutMs?: number; maxOutputChars?: number }) => Promise<ShellResult>;
-    artifacts?: { dir(runId: string): Promise<string> };
+    artifacts?: { dir(runId: string): Promise<string>; read?(runId: string, relPath: string): Promise<Uint8Array> };
     dataDir?: string;
   };
 }
@@ -116,7 +116,7 @@ export const asCtx = (ctx: unknown): Ctx => ctx as Ctx;
 
 /** Run one of strut's own steps with this step's context. A graph step
  *  answers a failure as text: that is thrown. */
-async function strut<T>(ctx: Ctx, type: string, config: Record<string, unknown>): Promise<T> {
+export async function strut<T>(ctx: Ctx, type: string, config: Record<string, unknown>): Promise<T> {
   const def = ctx.registry?.[type];
   if (!def) throw new Error(`stadeum/code-graph needs strut's ${type} step, and this strut server has none`);
   const out = await def.run(def.input.parse(config), ctx);
@@ -124,10 +124,10 @@ async function strut<T>(ctx: Ctx, type: string, config: Record<string, unknown>)
   return out as T;
 }
 
-const graph = <T>(ctx: Ctx, step: string, config: Record<string, unknown>) => strut<T>(ctx, `graph/${step}`, config);
+export const graph = <T>(ctx: Ctx, step: string, config: Record<string, unknown>) => strut<T>(ctx, `graph/${step}`, config);
 
 /** `fn` on every item, `n` at a time. */
-async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<unknown>): Promise<void> {
+export async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<unknown>): Promise<void> {
   let next = 0;
   const worker = async () => {
     while (next < items.length) await fn(items[next++]!);
@@ -141,7 +141,7 @@ const chunks = <T>(xs: T[], size: number): T[][] => {
   return out;
 };
 
-const text = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+export const text = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 
 const hashOf = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
@@ -153,7 +153,7 @@ const hashOf = (s: string) => createHash("sha256").update(s).digest("hex").slice
  */
 export const codeId = (url: string, parsedKey: string) => createHash("sha256").update(`${url}#${parsedKey}`).digest("hex").slice(0, 24);
 
-const said = (err: unknown) => (err instanceof Error ? err.message : String(err));
+export const said = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 // ── what the graph holds ──────────────────────────────────────────────────
 
@@ -231,7 +231,7 @@ export interface Have {
 }
 
 /** Every node the graph holds for a repository's code, by key. */
-async function held(ctx: Ctx, url: string): Promise<Map<string, Have>> {
+export async function held(ctx: Ctx, url: string): Promise<Map<string, Have>> {
   const out = new Map<string, Have>();
   for (const type of TYPES) {
     for (const n of await all(ctx, type, { repo: url })) {
@@ -443,7 +443,7 @@ export interface Done {
  * deleted functions that call each other), so links and deletes are
  * written one after another.
  */
-const AT_ONCE = 8;
+export const AT_ONCE = 8;
 
 /** Write a plan: the nodes, then the links, then each node's `links` hash. */
 async function apply(ctx: Ctx, have: Map<string, Have>, p: Plan): Promise<Done> {

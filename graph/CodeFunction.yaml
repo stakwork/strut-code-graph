@@ -16,10 +16,17 @@ attributes:
   # Of the links out of it, written once they are in the graph: what tells
   # the next pass they are in place.
   links: ?string
+  # What it is and does, in a sentence or a few: written by the `describe`
+  # workflow's model from the code, and searched with the name and path.
+  description: ?string
+  # The `hash` the description was written for: it is written again once the
+  # two differ.
+  described: ?string
 key_spec: code_id
 index: [name, path]
 title_key: name
-# Found by name and path for now. A description, and a vector for it, come with the describe pass.
+# Found by its name, path and description as words, and from its file and what calls it.
+# No vector: a repository has too many functions for one each.
 embed: false
 edges:
   - [CALLS, CodeFunction]

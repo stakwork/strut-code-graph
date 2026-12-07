@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { KINDS, LINKS, TYPES, codeId, pending as pendingOf, plan, wanted, type Ctx, type Have, type Parsed, type ParsedNode } from "./steps/_graph.ts";
+import { DESCRIBED, asks, promptFor, windows } from "./steps/_describe.ts";
 
 const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
 const HERE = resolve(".");
@@ -241,6 +242,69 @@ describe("which repositories wait for a pass", () => {
   });
 });
 
+describe("what the model is asked to describe", () => {
+  const SOURCE = ["export function a() {", "  return 1;", "}", "", "export function b() {", "  return 2;", "}", ""].join("\n");
+  const held = (type: string, name: string, start: number, end: number, more: Record<string, unknown> = {}): Have => ({
+    ref_id: `ref-${name}`,
+    type,
+    key: `key-${name}`,
+    props: { name, path: "src/x.ts", start, end, hash: "h", ...more },
+  });
+
+  it("hands a file over whole when it fits, every line numbered", () => {
+    assert.deepEqual(windows(SOURCE, 1000), [{ first: 1, last: 7, text: "1\texport function a() {\n2\t  return 1;\n3\t}\n4\t\n5\texport function b() {\n6\t  return 2;\n7\t}" }]);
+    assert.deepEqual(windows("", 1000), []);
+  });
+
+  it("cuts a long file at line ends into pieces that leave nothing out", () => {
+    const pieces = windows(SOURCE, 45)!;
+    assert.ok(pieces.length > 1);
+    assert.equal(pieces[0]!.first, 1);
+    assert.equal(pieces.at(-1)!.last, 7);
+    for (const [i, piece] of pieces.entries()) {
+      assert.ok(piece.text.length <= 45, `a piece of ${piece.text.length} characters`);
+      if (i) assert.equal(piece.first, pieces[i - 1]!.last + 1, "the next piece starts on the next line");
+    }
+    assert.equal(pieces.map((piece) => piece.text).join("\n"), windows(SOURCE, 1000)![0]!.text);
+  });
+
+  it("hands over no file with a line longer than a piece: that is not code a person wrote", () => {
+    assert.equal(windows(`const x = "${"a".repeat(200)}";\n`, 100), undefined);
+  });
+
+  it("asks for the file with its first piece, and for each thing with the piece it starts in", () => {
+    const file = held("CodeFile", "x.ts", 0, 0);
+    const stale = [held("CodeFunction", "b", 5, 7), file, held("CodeFunction", "a", 1, 3), held("CodeClass", "Shape", 5, 6, { kind: "trait" }), held("CodeEndpoint", "/users", 6, 6, { verb: "GET" })];
+    const whole = asks(stale, { first: 1, last: 7, text: "" }, true);
+    assert.deepEqual(
+      whole.map((a) => `${a.n}. ${a.what}`),
+      ["0. the file as a whole", "1. function `a` (lines 1 to 3)", "2. interface `Shape` (lines 5 to 6)", "3. function `b` (lines 5 to 7)", "4. endpoint `GET /users` (lines 6 to 6)"],
+    );
+    // In two pieces: the file once, each thing once.
+    assert.deepEqual(asks(stale, { first: 1, last: 4, text: "" }, true).map((a) => a.node.props["name"]), ["x.ts", "a"]);
+    assert.deepEqual(asks(stale, { first: 5, last: 7, text: "" }, false).map((a) => `${a.n} ${a.node.props["name"]}`), ["1 Shape", "2 b", "3 /users"]);
+    // Nothing stale in a piece: nothing to ask, and so no call.
+    assert.deepEqual(asks([held("CodeFunction", "b", 5, 7)], { first: 1, last: 4, text: "" }, true), []);
+  });
+
+  it("puts the page's words first, then the file, then what is asked", () => {
+    const window = windows(SOURCE, 1000)![0]!;
+    const prompt = promptFor({ instructions: "  Say what it is for.  ", url: URL_, path: "src/x.ts", lines: 7, window, pieces: 1, asks: asks([held("CodeFunction", "a", 1, 3)], window, true) });
+    assert.ok(prompt.startsWith("Say what it is for.\n"));
+    assert.match(prompt, /\nFile: src\/x\.ts\. Each line starts with its number\.\n/);
+    assert.match(prompt, /<file>\n1\texport function a\(\) \{\n[\s\S]*\n<\/file>/);
+    assert.match(prompt, /by its number:\n1\. function `a` \(lines 1 to 3\)\n/);
+    // A piece of a longer file says which lines it is; and with no page there is still something to go by.
+    const part = promptFor({ instructions: "", url: URL_, path: "src/x.ts", lines: 70, window: { first: 31, last: 60, text: "31\tx" }, pieces: 3, asks: [] });
+    assert.match(part, /File: src\/x\.ts, lines 31 to 60 of 70\./);
+    assert.match(part, /^Describe each item in one plain sentence/);
+  });
+
+  it("describes files, functions, classes, data types, endpoints and pages, and no request or test", () => {
+    assert.deepEqual(Object.keys(DESCRIBED).sort(), ["CodeClass", "CodeDataModel", "CodeEndpoint", "CodeFile", "CodeFunction", "CodePage"]);
+  });
+});
+
 /** git on this machine with none of its own config: for the test's repository. */
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", args, {
@@ -308,8 +372,10 @@ export class Calculator {
 }
 `;
 
-// Two names strut's own comparison of identities would take for one.
-const NAMES = `export function fooBar(): number {
+// Two names strut's own comparison of identities would take for one. Its
+// first line is what a workflow's template looks like, and is not one.
+const NAMES = `// Not a template: {{ input.url }} and {{ nope.missing }}
+export function fooBar(): number {
   return 1;
 }
 
@@ -339,6 +405,8 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
   let REPO: string;
   let strut: any;
   let store: any;
+  /** Every prompt the stand-in model was handed, as text. */
+  const prompts: string[] = [];
 
   const commit = async (files: Record<string, string>, message: string): Promise<string> => {
     for (const [path, text] of Object.entries(files)) {
@@ -389,6 +457,15 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     await once("head", "graph/edit-node", { ref_id: repo!.ref_id, node_data: { head } });
   };
   const index = async (url = REPO) => (await find("CodeIndex", { repo: url }))[0]?.properties;
+  /** The `describe` workflow on the repository, as a person: its last step's output. */
+  const describeRepo = async () => {
+    const r = await strut.run("stadeum/code-graph/describe", { url: REPO }, { actor: "root", principal: "root" });
+    assert.equal(r.status, "success", JSON.stringify(r.error));
+    return r.output as { files: number; left: number; calls: number; failed: number; described: number; cost: number };
+  };
+  const promptOf = (path: string) => prompts.find((p) => p.includes(`\nFile: ${path}.`)) ?? assert.fail(`no call for ${path}`);
+  /** What a call asked for, as its numbered lines. */
+  const askedIn = (prompt: string) => (prompt.split("Describe each of these, by its number:")[1] ?? "").trim().split("\n\n")[0]!.split("\n");
   /** The `check` workflow as its schedule runs it, as the person who owns
    *  it: what `ingest` answered for each repository it was handed. */
   const check = async () => {
@@ -408,6 +485,25 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     REPO = pathToFileURL(work).href;
 
     store = new (await from<any>("store.ts")).MemoryRunStore();
+    // The model that writes descriptions, stood in for through strut's hook
+    // on every model it builds: it records what it was handed and answers
+    // each number it was asked with what that number was. A key that is no
+    // one's, so nothing reaches a provider even if the stand-in were skipped.
+    process.env["ANTHROPIC_API_KEY"] = "stand-in";
+    delete process.env["ANTHROPIC_BASE_URL"];
+    const { registerModelWrapper } = await from<any>("extensions.ts");
+    const { mockModel } = await from<any>("privacy/testing/mock-model.ts");
+    const standIn = mockModel({
+      turns: [
+        (prompt: Array<{ role: string; content: unknown }>) => {
+          const text = prompt.map((m) => (typeof m.content === "string" ? m.content : (m.content as Array<{ text?: string }>).map((part) => part.text ?? "").join(""))).join("\n");
+          prompts.push(text);
+          const asked = [...(text.split("Describe each of these, by its number:")[1] ?? "").matchAll(/^(\d+)\. (.+)$/gm)];
+          return [{ type: "text", text: JSON.stringify({ descriptions: asked.map((m) => ({ n: Number(m[1]), description: `About ${m[2]}` })) }) }];
+        },
+      ],
+    });
+    registerModelWrapper(() => standIn);
     const { createStrut } = await from<any>("createStrut.ts");
     const { openGraphBackend } = await from<any>("graph/backend.ts");
     const { PRIVATE_NAMESPACE } = await from<any>("graph/ladybug/namespaces.ts");
@@ -524,6 +620,37 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.deepEqual(again.changes, { created: 0, updated: 0, removed: 0, linked: 0, unlinked: 0 }, "a pass over the same commit writes nothing");
   });
 
+  it("describes what the index holds, a file in a call, as the Code Descriptions page says to", async () => {
+    const out = await describeRepo();
+    assert.deepEqual({ files: out.files, left: out.left, calls: out.calls, failed: out.failed, described: out.described }, { files: 4, left: 0, calls: 4, failed: 0, described: 15 }, JSON.stringify(out));
+    assert.equal(prompts.length, 4, "one call for a file");
+
+    const math = promptOf("src/math.ts");
+    assert.match(math, /You are writing the descriptions in an index of a repository's code\./, "the page's words");
+    assert.match(math, /\n5\texport function double\(n: number\): number \{\n/, "the file's text, each line numbered");
+    assert.deepEqual(askedIn(math), ["0. the file as a whole", "1. function `add` (lines 1 to 3)", "2. function `double` (lines 5 to 7)", "3. function `unused` (lines 9 to 11)"]);
+    assert.deepEqual(askedIn(promptOf("src/calc.ts")), [
+      "0. the file as a whole",
+      "1. interface `Shape` (lines 3 to 5)",
+      "2. data type `Shape` (lines 3 to 5)",
+      "3. class `Calculator` (lines 7 to 19)",
+      "4. function `Calculator.plus` (lines 10 to 13)",
+      "5. function `Calculator.twice` (lines 15 to 18)",
+    ]);
+
+    assert.match(promptOf("src/names.ts"), /\n1\t\/\/ Not a template: \{\{ input\.url \}\} and \{\{ nope\.missing \}\}\n/, "code that looks like a template reaches the model as it is");
+
+    const double = await one("CodeFunction", "double");
+    assert.equal(double.properties["description"], "About function `double` (lines 5 to 7)");
+    assert.equal(double.properties["described"], double.properties["hash"], "described at the text it is of");
+    assert.equal((await one("CodeFile", "math.ts")).properties["description"], "About the file as a whole");
+    assert.equal((await one("CodeClass", "Calculator")).properties["description"], "About class `Calculator` (lines 7 to 19)");
+
+    // Described once: a second run finds nothing stale and asks nothing.
+    assert.deepEqual(await describeRepo(), { files: 0, left: 0, calls: 0, failed: 0, described: 0, cost: 0 });
+    assert.equal(prompts.length, 4);
+  });
+
   it("writes only what a commit changed: moved code keeps its node, changed code is written again, gone code is deleted, and the links follow", async () => {
     const second = await commit({ "src/math.ts": MATH_2, "src/app.ts": APP_2 }, "second");
     await setHead(second);
@@ -551,6 +678,23 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.equal((await index())?.["commit"], second);
     // run → triple in, run → double out; app.ts imports triple, not double; math.ts contains triple; triple's two calls.
     assert.equal(result.changes.unlinked, 2);
+  });
+
+  it("describes again only what the commit changed", async () => {
+    prompts.length = 0;
+    const out = await describeRepo();
+    assert.deepEqual({ files: out.files, left: out.left }, { files: 2, left: 0 }, JSON.stringify(out));
+    assert.equal(prompts.length, 2, "math.ts and app.ts: calc.ts and names.ts did not change");
+    // `add` only moved, so it keeps its description and is not asked about.
+    assert.deepEqual(askedIn(promptOf("src/math.ts")), ["0. the file as a whole", "1. function `double` (lines 8 to 10)", "2. function `triple` (lines 12 to 14)"]);
+    assert.deepEqual(askedIn(promptOf("src/app.ts")), ["0. the file as a whole", "1. function `run` (lines 3 to 5)"]);
+    const add = await one("CodeFunction", "add");
+    assert.equal(add.properties["description"], "About function `add` (lines 1 to 3)", "as it was written at the first commit");
+    assert.equal(add.properties["described"], add.properties["hash"]);
+    assert.equal((await one("CodeFunction", "triple")).properties["description"], "About function `triple` (lines 12 to 14)");
+    assert.equal((await one("CodeFunction", "double")).properties["description"], "About function `double` (lines 8 to 10)");
+    // A test and a request are not described: nothing on them, nothing asked.
+    assert.equal(prompts.some((p) => /\d+\. (test|request) /.test(p)), false);
   });
 
   it("records a pass that failed, and waits for the head to move before trying again", async () => {
