@@ -1,0 +1,10 @@
+description: Drop the index of a repo that left the box.
+input:
+  # The deleted Repository's values as they were: strut hands them to a
+  # workflow started by `on: deleted`.
+  node: { type: json, required: false, description: "The repository's node as it was" }
+steps:
+  - id: forget
+    type: forget
+    config:
+      url: "{{ input.node.url }}"

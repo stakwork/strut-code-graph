@@ -1,0 +1,17 @@
+description: Index a repo's code at its latest commit.
+input:
+  url:
+    type: string
+    description: The repository's url
+params:
+  # Paths left out of the index: code a repository carries but did not write.
+  exclude: ["**/node_modules/**", "**/vendor/**", "**/dist/**", "**/.next/**", "**/target/**"]
+  # The largest file parsed, in bytes.
+  max_file_size: 2000000
+steps:
+  - id: index
+    type: ingest
+    config:
+      url: "{{ input.url }}"
+      exclude: "{{ params.exclude }}"
+      max_file_size: "{{ params.max_file_size }}"

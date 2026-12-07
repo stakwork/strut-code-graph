@@ -1,0 +1,15 @@
+description: Every 15 minutes, index each repo whose code changed.
+steps:
+  - id: pending
+    type: pending
+  - id: ingest
+    type: foreach
+    config:
+      items: "{{ pending.ingest }}"
+      body:
+        id: repository
+        type: subflow
+        config:
+          workflow: ingest
+          input:
+            url: "{{ $current }}"

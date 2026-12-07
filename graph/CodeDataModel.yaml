@@ -1,0 +1,23 @@
+type_description: A data type in one of the box's repositories, such as a struct, a type alias, a schema or a table's model. Kept by the stadeum/code-graph package from the repository's indexed commit; the text itself stays in git, at `path`, lines `start` to `end`.
+attributes:
+  # Its identity: a hash of the repository's address and of its type, path
+  # and name. No line number, so it stays the same when code above it moves.
+  code_id: string
+  # The repository's address: its Repository node's `url`.
+  repo: string
+  # The file's path in the repository.
+  path: string
+  name: string
+  # The lines it spans in the file, first and last.
+  start: int
+  end: int
+  # Of its text: a later commit tells by it whether this changed.
+  hash: string
+  # Of the links out of it, written once they are in the graph: what tells
+  # the next pass they are in place.
+  links: ?string
+key_spec: code_id
+index: [name, path]
+title_key: name
+# Found by name and path for now. A description, and a vector for it, come with the describe pass.
+embed: false

@@ -1,0 +1,578 @@
+/**
+ * stadeum/code-graph on a strut server, the way it runs on a box: installed
+ * from this directory (`file:`) into a strut started in this process from a
+ * checkout of stakwork/strut (`STRUT_DIR`, default `../strut`, with its
+ * install), on a LadybugDB file. A small repository on this machine stands
+ * in for one of the box's: its `Repository` node is written here as
+ * stadeum/code would write it (the package reads that type and requires no
+ * package), and its head is moved by hand as Code's `check` moves it.
+ *
+ * The passes need stakgraph's CLI with its `graph` command
+ * (stakwork/stakgraph#1876) on PATH, or at `STAKGRAPH_BIN`. Without one
+ * those tests skip themselves; what a pass is planned from is tested
+ * either way.
+ *
+ *   STRUT_DIR=../strut STAKGRAPH_BIN=/path/to/stakgraph npm test
+ */
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { KINDS, LINKS, TYPES, codeId, pending as pendingOf, plan, wanted, type Ctx, type Have, type Parsed, type ParsedNode } from "./steps/_graph.ts";
+
+const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
+const HERE = resolve(".");
+const from = async <T>(path: string): Promise<T> => (await import(pathToFileURL(join(STRUT, "src", path)).href)) as T;
+
+// The parser, when this machine has one: put first on the PATH strut hands a step's programs.
+if (process.env["STAKGRAPH_BIN"]) process.env["PATH"] = `${dirname(resolve(process.env["STAKGRAPH_BIN"]))}${delimiter}${process.env["PATH"] ?? ""}`;
+const HAS_PARSER = (() => {
+  try {
+    // An older stakgraph reads `graph` as a path and prints its own help.
+    return execFileSync("stakgraph", ["graph", "--help"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).includes("stakgraph graph");
+  } catch {
+    return false;
+  }
+})();
+
+const URL_ = "https://example.test/acme/app";
+
+const node = (node_type: string, file: string, name: string, more: Partial<ParsedNode> = {}): ParsedNode => ({
+  key: node_type === "File" ? `File:${file}` : `${node_type}:${file}:${more.operand ? `${more.operand}.` : ""}${name}`,
+  node_type,
+  name,
+  file,
+  start: 1,
+  end: 2,
+  hash: "h1",
+  ...more,
+});
+
+const PARSED: Parsed = {
+  nodes: [
+    node("File", "src/a.ts", "a.ts"),
+    node("Function", "src/a.ts", "run"),
+    node("Function", "src/a.ts", "add", { operand: "Calc", start: 5, end: 9 }),
+    node("Class", "src/a.ts", "Calc"),
+    node("Trait", "src/a.ts", "Shape"),
+    node("Endpoint", "src/a.ts", "/users", { verb: "GET" }),
+    node("UnitTest", "src/a.test.ts", "adds"),
+    node("Var", "src/a.ts", "LIMIT"),
+    node("Import", "src/a.ts", ""),
+    node("Directory", "src", "src"),
+  ],
+  edges: [
+    { source: "File:src/a.ts", edge_type: "CONTAINS", target: "Function:src/a.ts:run" },
+    { source: "File:src/a.ts", edge_type: "CONTAINS", target: "Var:src/a.ts:LIMIT" },
+    { source: "Function:src/a.ts:run", edge_type: "CALLS", target: "Function:src/a.ts:Calc.add" },
+    { source: "Function:src/a.ts:run", edge_type: "CALLS", target: "Function:src/a.ts:run" },
+    { source: "Function:src/a.ts:run", edge_type: "CONTAINS", target: "Var:src/a.ts:LIMIT" },
+    { source: "Class:src/a.ts:Calc", edge_type: "OPERAND", target: "Function:src/a.ts:Calc.add" },
+    { source: "Class:src/a.ts:Calc", edge_type: "IMPLEMENTS", target: "Trait:src/a.ts:Shape" },
+    { source: "Endpoint:src/a.ts:/users", edge_type: "HANDLER", target: "Function:src/a.ts:run" },
+    { source: "UnitTest:src/a.test.ts:adds", edge_type: "CALLS", target: "Function:src/a.ts:Calc.add" },
+  ],
+};
+
+const k = (parsedKey: string) => codeId(URL_, parsedKey);
+
+describe("what a pass is planned from", () => {
+  it("keeps the parser's files, functions, classes, data types, endpoints, requests, pages and tests, and nothing else", () => {
+    const want = wanted(URL_, PARSED);
+    assert.deepEqual(
+      [...want.values()].map((w) => `${w.type} ${w.data["name"]}`).sort(),
+      ["CodeClass Calc", "CodeClass Shape", "CodeEndpoint /users", "CodeFile a.ts", "CodeFunction Calc.add", "CodeFunction run", "CodeTest adds"],
+    );
+    const add = want.get(k("Function:src/a.ts:Calc.add"))!;
+    assert.deepEqual(add.data, { code_id: k("Function:src/a.ts:Calc.add"), repo: URL_, path: "src/a.ts", name: "Calc.add", start: 5, end: 9, hash: "h1" });
+    // A file has no lines; a class and a test say their kind; an endpoint its verb.
+    assert.deepEqual(want.get(k("File:src/a.ts"))!.data, { code_id: k("File:src/a.ts"), repo: URL_, path: "src/a.ts", name: "a.ts", hash: "h1" });
+    assert.equal(want.get(k("Class:src/a.ts:Calc"))!.data["kind"], "class");
+    assert.equal(want.get(k("Trait:src/a.ts:Shape"))!.data["kind"], "trait");
+    assert.equal(want.get(k("UnitTest:src/a.test.ts:adds"))!.data["kind"], "unit");
+    assert.equal(want.get(k("Endpoint:src/a.ts:/users"))!.data["verb"], "GET");
+  });
+
+  it("keeps a link when both ends are kept and the pair is one this package declares", () => {
+    const want = wanted(URL_, PARSED);
+    assert.deepEqual(want.get(k("File:src/a.ts"))!.out, [`CONTAINS ${k("Function:src/a.ts:run")}`]);
+    // Not to itself, and not to a variable.
+    assert.deepEqual(want.get(k("Function:src/a.ts:run"))!.out, [`CALLS ${k("Function:src/a.ts:Calc.add")}`]);
+    // OPERAND is not kept: a method's name carries its class.
+    assert.deepEqual(want.get(k("Class:src/a.ts:Calc"))!.out, [`IMPLEMENTS ${k("Trait:src/a.ts:Shape")}`]);
+    assert.deepEqual(want.get(k("Endpoint:src/a.ts:/users"))!.out, [`HANDLER ${k("Function:src/a.ts:run")}`]);
+    assert.equal(want.get(k("Function:src/a.ts:Calc.add"))!.links, undefined, "no links out, no hash of them");
+  });
+
+  it("hashes a node's links whatever order the parser gave them in", () => {
+    const both = [
+      { source: "File:src/a.ts", edge_type: "CONTAINS", target: "Function:src/a.ts:run" },
+      { source: "File:src/a.ts", edge_type: "CONTAINS", target: "Class:src/a.ts:Calc" },
+    ];
+    const one = wanted(URL_, { nodes: PARSED.nodes, edges: both }).get(k("File:src/a.ts"))!;
+    const other = wanted(URL_, { nodes: PARSED.nodes, edges: [...both].reverse() }).get(k("File:src/a.ts"))!;
+    assert.ok(one.links);
+    assert.equal(one.links, other.links);
+    assert.notEqual(one.links, wanted(URL_, PARSED).get(k("File:src/a.ts"))!.links);
+  });
+
+  it("plans only the difference: a new node, a changed one, a moved one, a gone one, and the links not known to be in place", () => {
+    const want = wanted(URL_, PARSED);
+    const held = (key: string, props: Record<string, unknown>): Have => ({ ref_id: `ref-${key}`, type: want.get(key)?.type ?? "CodeFunction", key, props: { code_id: key, repo: URL_, ...props } });
+    const asIs = (key: string): Have => held(key, { ...want.get(key)!.data, ...(want.get(key)!.links ? { links: want.get(key)!.links } : {}) });
+    const have = new Map<string, Have>(
+      [
+        asIs(k("File:src/a.ts")),
+        // Its text changed.
+        held(k("Function:src/a.ts:run"), { ...want.get(k("Function:src/a.ts:run"))!.data, hash: "old", links: want.get(k("Function:src/a.ts:run"))!.links }),
+        // It only moved, and LadybugDB hands a number back as it likes.
+        held(k("Function:src/a.ts:Calc.add"), { ...want.get(k("Function:src/a.ts:Calc.add"))!.data, start: 1n, end: "9" }),
+        // Its links were never recorded as written.
+        held(k("Class:src/a.ts:Calc"), { ...want.get(k("Class:src/a.ts:Calc"))!.data }),
+        asIs(k("Trait:src/a.ts:Shape")),
+        // It was an endpoint with no verb, and had links it has no more.
+        held(k("UnitTest:src/a.test.ts:adds"), { ...want.get(k("UnitTest:src/a.test.ts:adds"))!.data, skipped: "x", links: "stale" }),
+        // Gone from the repository.
+        held(k("Function:src/a.ts:gone"), { path: "src/a.ts", name: "gone", hash: "h" }),
+      ].map((h) => [h.key, h]),
+    );
+    const p = plan(want, have);
+    assert.deepEqual(p.create.map((w) => w.key), [k("Endpoint:src/a.ts:/users")]);
+    assert.deepEqual(
+      p.update.map((u) => [u.have.key, u.set, u.unset]),
+      [
+        [k("Function:src/a.ts:run"), { hash: "h1" }, []],
+        [k("Function:src/a.ts:Calc.add"), { start: 5 }, []],
+        [k("UnitTest:src/a.test.ts:adds"), {}, ["skipped"]],
+      ],
+    );
+    assert.deepEqual(p.remove.map((h) => h.key), [k("Function:src/a.ts:gone")]);
+    assert.deepEqual(p.relink.map((w) => w.key).sort(), [k("Class:src/a.ts:Calc"), k("Endpoint:src/a.ts:/users"), k("UnitTest:src/a.test.ts:adds")].sort());
+    // And nothing at all when the graph holds what is wanted.
+    const same = new Map([...want.values()].map((w) => [w.key, asIs(w.key)]));
+    assert.deepEqual(plan(want, same), { create: [], update: [], remove: [], relink: [] });
+  });
+
+  it("declares in graph/ every type and every link the steps write", async () => {
+    const files = (await readdir(join(HERE, "graph"))).filter((f) => f.endsWith(".yaml")).map((f) => f.slice(0, -5));
+    assert.deepEqual(files.sort(), [...TYPES, "CodeIndex"].sort());
+    assert.deepEqual([...new Set(Object.values(KINDS).map((kind) => kind.type))].sort(), [...TYPES].sort());
+    const declared: string[] = [];
+    for (const type of TYPES) {
+      const text = await readFile(join(HERE, "graph", `${type}.yaml`), "utf8");
+      for (const m of text.matchAll(/^\s+- \[([A-Z_]+), ([A-Za-z]+)\]$/gm)) declared.push(`${type} ${m[1]} ${m[2]}`);
+    }
+    const written = LINKS.flatMap((l) => l.targets.map((t) => `${l.source} ${l.edge} ${t}`));
+    assert.deepEqual(declared.sort(), written.sort());
+  });
+});
+
+describe("which repositories wait for a pass", () => {
+  const A = "https://example.test/acme/a";
+  const B = "https://example.test/acme/b";
+  const C = "https://example.test/acme/c";
+  const D = "https://example.test/acme/d";
+  type Shell = NonNullable<NonNullable<Ctx["services"]>["shell"]>;
+  const ok: Shell = async () => ({ code: 0, stdout: "Usage: stakgraph graph [OPTIONS] <FILE_OR_DIR>...", stderr: "", truncated: false, timedOut: false });
+  /** A step context whose graph holds these nodes, by type. A type given as text is one the graph does not have. */
+  const ctxOf = (nodes: Record<string, Array<Record<string, unknown>> | string>, shell: Shell = ok): Ctx => ({
+    runId: "run",
+    services: { shell, dataDir: "/" },
+    registry: {
+      "graph/find": {
+        input: { parse: (v) => v },
+        run: async (cfg) => {
+          const held = nodes[(cfg as { node_type: string }).node_type] ?? [];
+          return typeof held === "string" ? held : { nodes: held.map((properties, i) => ({ ref_id: `ref-${i}`, properties })) };
+        },
+      },
+    },
+  });
+  const graph = {
+    Repository: [
+      { url: A, head: "a2" }, // indexed at an older commit
+      { url: B, head: "b1" }, // indexed at its head
+      { url: C, head: "c1" }, // never indexed
+      { url: D }, // its head is not known yet
+      { url: "https://example.test/acme/e", head: "e1" }, // a pass failed at this head
+    ],
+    CodeIndex: [
+      { repo: A, commit: "a1" },
+      { repo: B, commit: "b1" },
+      { repo: "https://example.test/acme/e", commit: "e0", failed: "e1", problem: "no access" },
+    ],
+  };
+
+  it("names each repository whose head its index is not at, but not one a pass already failed on there", async () => {
+    assert.deepEqual(await pendingOf(ctxOf(graph)), { ingest: [A, C] });
+    assert.deepEqual(await pendingOf(ctxOf({ ...graph, Repository: [{ url: B, head: "b1" }] })), { ingest: [] });
+  });
+
+  it("names none on a server that keeps no repositories", async () => {
+    assert.deepEqual(await pendingOf(ctxOf({ Repository: "graph/find: unknown type Repository", CodeIndex: [] })), { ingest: [] });
+  });
+
+  it("names none, and says why, when this server has no stakgraph or one from before `graph`", async () => {
+    const none = await pendingOf(
+      ctxOf(graph, async () => {
+        throw new Error("spawn stakgraph ENOENT");
+      }),
+    );
+    assert.deepEqual(none.ingest, []);
+    assert.equal(none.waiting, 2);
+    assert.match(none.problem ?? "", /stakgraph is not on this server's PATH/);
+    // An older one reads `graph` as a path and prints its own help, with exit code 0.
+    const old = await pendingOf(ctxOf(graph, async () => ({ code: 0, stdout: "Usage: stakgraph [OPTIONS] [FILE_OR_DIR]... [COMMAND]", stderr: "", truncated: false, timedOut: false })));
+    assert.deepEqual(old.ingest, []);
+    assert.match(old.problem ?? "", /needs a newer stakgraph/);
+    // With nothing waiting, the parser is not asked for at all.
+    let asked = 0;
+    await pendingOf(
+      ctxOf({ ...graph, Repository: [{ url: B, head: "b1" }] }, async () => {
+        asked++;
+        return { code: 0, stdout: "", stderr: "", truncated: false, timedOut: false };
+      }),
+    );
+    assert.equal(asked, 0);
+  });
+});
+
+/** git on this machine with none of its own config: for the test's repository. */
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@example.test",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@example.test",
+    },
+  }).trim();
+
+const MATH_1 = `export function add(a: number, b: number): number {
+  return a + b;
+}
+
+export function double(n: number): number {
+  return add(n, n);
+}
+
+export function unused(): number {
+  return 1;
+}
+`;
+
+// Three lines above everything, `double` changed, `unused` gone, `triple` new.
+const MATH_2 = `// Arithmetic.
+// Kept small.
+
+export function add(a: number, b: number): number {
+  return a + b;
+}
+
+export function double(n: number): number {
+  return add(n, n) + 0;
+}
+
+export function triple(n: number): number {
+  return add(double(n), n);
+}
+`;
+
+const CALC = `import { add, double } from "./math";
+
+export interface Shape {
+  area(): number;
+}
+
+export class Calculator {
+  total = 0;
+
+  plus(n: number): Calculator {
+    this.total = add(this.total, n);
+    return this;
+  }
+
+  twice(): Calculator {
+    this.total = double(this.total);
+    return this;
+  }
+}
+`;
+
+// Two names strut's own comparison of identities would take for one.
+const NAMES = `export function fooBar(): number {
+  return 1;
+}
+
+export function foo_bar(): number {
+  return 2;
+}
+`;
+
+const APP_1 = `import { double } from "./math";
+
+export function run(n: number): number {
+  return double(n) + 1;
+}
+`;
+
+// `run` calls `triple` now, and `double` no more.
+const APP_2 = `import { triple } from "./math";
+
+export function run(n: number): number {
+  return triple(n) + 1;
+}
+`;
+
+describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakgraph with a `graph` command on PATH (set STAKGRAPH_BIN)" }, () => {
+  let root: string;
+  let work: string;
+  let REPO: string;
+  let strut: any;
+  let store: any;
+
+  const commit = async (files: Record<string, string>, message: string): Promise<string> => {
+    for (const [path, text] of Object.entries(files)) {
+      await mkdir(dirname(join(work, path)), { recursive: true });
+      await writeFile(join(work, path), text);
+    }
+    git(work, "add", "-A");
+    git(work, "commit", "--quiet", "-m", message);
+    return git(work, "rev-parse", "HEAD");
+  };
+
+  /** One step as a workflow of its own runs it, as a person. */
+  const once = async (name: string, step: string, config: Record<string, unknown>) => {
+    await strut.workspace.publishWorkflowByContent(`test/${name}`, `steps:\n  - id: s\n    type: ${step}\n    config: ${JSON.stringify(config)}\n`);
+    const r = await strut.run(`test/${name}`, {}, { actor: "root", principal: "root" });
+    assert.equal(r.status, "success", JSON.stringify(r.error));
+    const out = r.output.s ?? r.output;
+    assert.notEqual(typeof out, "string", String(out));
+    return out;
+  };
+  const find = async (type: string, where: Record<string, unknown> = {}) =>
+    (await once("find", "graph/find", { node_type: type, where, limit: 500 })).nodes as Array<{ ref_id: string; properties: Record<string, any> }>;
+  /** Every node of the repository's index, one type after another: `once`
+   *  publishes a workflow of one name, so its calls never run side by side. */
+  const everything = async (types: string[] = TYPES) => {
+    const out: Array<{ ref_id: string; properties: Record<string, any> }> = [];
+    for (const type of types) out.push(...(await find(type, { repo: REPO })));
+    return out;
+  };
+  const one = async (type: string, name: string) => {
+    const found = (await find(type, { repo: REPO })).filter((n) => n.properties["name"] === name);
+    assert.equal(found.length, 1, `${type} ${name}: ${found.length}`);
+    return found[0]!;
+  };
+  /** The links out of a node, each `<EDGE> <target's name>`, sorted. */
+  const out = async (type: string, name: string) => {
+    const source = await one(type, name);
+    const all = await everything();
+    const nameOf = new Map(all.map((n) => [n.ref_id, n.properties["name"] as string]));
+    const { edges } = await once("edges", "graph/graph-edges", { ref_ids: [source.ref_id], among: all.map((n) => n.ref_id) });
+    return (edges as Array<{ source: string; target: string; edge_type: string }>)
+      .filter((e) => e.source === source.ref_id)
+      .map((e) => `${e.edge_type} ${nameOf.get(e.target)}`)
+      .sort();
+  };
+  const setHead = async (head: string) => {
+    const [repo] = await find("Repository", { url: REPO });
+    await once("head", "graph/edit-node", { ref_id: repo!.ref_id, node_data: { head } });
+  };
+  const index = async (url = REPO) => (await find("CodeIndex", { repo: url }))[0]?.properties;
+  /** The `check` workflow as its schedule runs it, as the person who owns
+   *  it: what `ingest` answered for each repository it was handed. */
+  const check = async () => {
+    const r = await strut.run("stadeum/code-graph/check", {}, { actor: "root", principal: "root" });
+    assert.equal(r.status, "success", JSON.stringify(r.error));
+    return r.output as any[];
+  };
+  /** What `check` would hand to `ingest` now. */
+  const pending = () => once("pending", "stadeum/code-graph/pending", {}) as Promise<{ ingest: string[]; waiting?: number; problem?: string }>;
+
+  before(async () => {
+    delete process.env["STRUT_API_KEY"];
+    root = await mkdtemp(join(tmpdir(), "strut-code-graph-test-"));
+    work = join(root, "acme", "app");
+    await mkdir(work, { recursive: true });
+    git(root, "init", "--quiet", "--initial-branch=main", work);
+    REPO = pathToFileURL(work).href;
+
+    store = new (await from<any>("store.ts")).MemoryRunStore();
+    const { createStrut } = await from<any>("createStrut.ts");
+    const { openGraphBackend } = await from<any>("graph/backend.ts");
+    const { PRIVATE_NAMESPACE } = await from<any>("graph/ladybug/namespaces.ts");
+    const { GraphWorkspaceStore } = await from<any>("graph/workspace-store.ts");
+    const graph = await openGraphBackend({ kind: "ladybug", path: join(root, "graph.lbug"), namespace: PRIVATE_NAMESPACE }, { embeddings: false });
+    strut = await createStrut({
+      workspace: new GraphWorkspaceStore(graph, { materializeDir: join(root, "steps"), appsDir: join(root, "apps") }),
+      dataDir: root,
+      store,
+      serveUi: false,
+      enableChat: false,
+      autoResume: false,
+      orchestrator: false,
+      builder: false,
+      systemWorkflows: false,
+      browserWorkflows: false,
+      privacyWorkflows: false,
+      mediaWorkflows: false,
+      views: false,
+      concepts: { personal: false, claims: false },
+      stt: false,
+      jamie: false,
+      earnings: false,
+      staff: false,
+      worker: false,
+    });
+    // Installed by a person, as a box's admin does: they own its workflows,
+    // so its schedule runs as them. Strut trusts `x-strut-actor` only beside
+    // its key, which is set for the install alone.
+    const key = `key-${randomBytes(8).toString("hex")}`;
+    process.env["STRUT_API_KEY"] = key;
+    try {
+      const res = await strut.app.request("/packages/install", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${key}`, "x-strut-actor": "root" },
+        body: JSON.stringify({ ref: `file:${HERE}` }),
+      });
+      const body = await res.json();
+      assert.equal(res.status, 201, JSON.stringify(body));
+    } finally {
+      delete process.env["STRUT_API_KEY"];
+    }
+    // The box's repositories are another package's: its type, as far as this one reads it.
+    await once("schema", "graph/create-schema", { type: "Repository", attributes: { url: "string", name: "string", head: "?string" }, key_spec: "url", title_key: "name" });
+  });
+
+  after(async () => {
+    await strut?.close?.();
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  it("installs whole: its types, its workflows and the schedule, and says it needs stakgraph", async () => {
+    const { packages } = await (await strut.app.request("/packages")).json();
+    const pkg = packages.find((p: any) => p.package === "stadeum/code-graph");
+    assert.ok(pkg, "installed");
+    assert.deepEqual(pkg.missing?.binaries ?? [], [], "stakgraph is on this machine's PATH");
+    const { automations } = await (await strut.app.request("/automations")).json();
+    assert.ok(automations.find((a: any) => a.package === "stadeum/code-graph"), "check's schedule is installed");
+  });
+
+  it("has nothing to do while no repository has a head", async () => {
+    assert.deepEqual(await pending(), { ingest: [] });
+    await once("repo", "graph/create-node", { node_type: "Repository", node_data: { url: REPO, name: "app" } });
+    assert.deepEqual(await pending(), { ingest: [] });
+    assert.deepEqual(await check(), []);
+  });
+
+  let first: string;
+  let refs: Record<string, string>;
+
+  it("indexes a repository at its head: a node for each piece of code, where it is, and no text", async () => {
+    first = await commit({ "src/math.ts": MATH_1, "src/calc.ts": CALC, "src/app.ts": APP_1, "src/names.ts": NAMES, "node_modules/dep/index.ts": "export function vendored() {}\n" }, "first");
+    await setHead(first);
+    assert.deepEqual(await pending(), { ingest: [REPO] });
+    const [result] = await check();
+    assert.equal(result.indexed, true, JSON.stringify(result));
+    assert.equal(result.commit, first);
+
+    const files = await find("CodeFile", { repo: REPO });
+    assert.deepEqual(files.map((n) => n.properties["path"]).sort(), ["src/app.ts", "src/calc.ts", "src/math.ts", "src/names.ts"], "node_modules is left out");
+    const functions = await find("CodeFunction", { repo: REPO });
+    assert.deepEqual(functions.map((n) => n.properties["name"]).sort(), ["Calculator.plus", "Calculator.twice", "add", "double", "fooBar", "foo_bar", "run", "unused"], "names that differ only by case or punctuation are two nodes");
+    const double = await one("CodeFunction", "double");
+    assert.equal(double.properties["path"], "src/math.ts");
+    assert.equal(Number(double.properties["start"]), 5);
+    assert.equal(Number(double.properties["end"]), 7);
+    assert.equal(double.properties["code_id"], codeId(REPO, "Function:src/math.ts:double"));
+    assert.match(double.properties["hash"], /^[0-9a-f]{16}$/);
+    for (const key of Object.keys(double.properties)) assert.ok(!["body", "code", "text", "content"].includes(key), `no source text on a node: ${key}`);
+    assert.equal((await one("CodeClass", "Calculator")).properties["kind"], "class");
+    assert.equal((await one("CodeClass", "Shape")).properties["kind"], "trait");
+    assert.equal((await find("CodeDataModel", { repo: REPO })).length, 1);
+
+    assert.deepEqual(await out("CodeFile", "math.ts"), ["CONTAINS add", "CONTAINS double", "CONTAINS unused"]);
+    assert.deepEqual(await out("CodeFile", "app.ts"), ["CONTAINS run", "IMPORTS double"]);
+    assert.deepEqual(await out("CodeFunction", "run"), ["CALLS double"]);
+    assert.deepEqual(await out("CodeFunction", "double"), ["CALLS add"]);
+    assert.deepEqual(await out("CodeFunction", "Calculator.twice"), ["CALLS double"]);
+
+    const idx = await index();
+    assert.equal(idx?.["commit"], first);
+    assert.equal(Number(idx?.["node_count"]), result.nodes);
+    assert.equal(Number(idx?.["link_count"]), result.links);
+    assert.equal(result.changes.created, result.nodes);
+
+    refs = Object.fromEntries(functions.map((n) => [n.properties["name"], n.ref_id]));
+  });
+
+  it("has nothing to do again until the head moves", async () => {
+    assert.deepEqual(await pending(), { ingest: [] });
+    assert.deepEqual(await check(), []);
+    const again = await once("again", "stadeum/code-graph/ingest", { url: REPO, again: true });
+    assert.equal(again.indexed, true);
+    assert.deepEqual(again.changes, { created: 0, updated: 0, removed: 0, linked: 0, unlinked: 0 }, "a pass over the same commit writes nothing");
+  });
+
+  it("writes only what a commit changed: moved code keeps its node, changed code is written again, gone code is deleted, and the links follow", async () => {
+    const second = await commit({ "src/math.ts": MATH_2, "src/app.ts": APP_2 }, "second");
+    await setHead(second);
+    const [result] = await check();
+    assert.equal(result.indexed, true, JSON.stringify(result));
+    // triple is new; unused is gone; add and double moved (double changed too), math.ts and app.ts changed, run changed.
+    assert.equal(result.changes.created, 1);
+    assert.equal(result.changes.removed, 1);
+    assert.equal(result.changes.updated, 5);
+
+    const add = await one("CodeFunction", "add");
+    assert.equal(add.ref_id, refs["add"], "the same node");
+    assert.equal(Number(add.properties["start"]), 4, "three lines down");
+    const double = await one("CodeFunction", "double");
+    assert.equal(double.ref_id, refs["double"]);
+    assert.equal((await find("CodeFunction", { repo: REPO })).some((n) => n.properties["name"] === "unused"), false);
+    // Untouched files' nodes are as they were.
+    assert.equal((await one("CodeFunction", "Calculator.plus")).ref_id, refs["Calculator.plus"]);
+
+    assert.deepEqual(await out("CodeFunction", "triple"), ["CALLS add", "CALLS double"]);
+    assert.deepEqual(await out("CodeFunction", "run"), ["CALLS triple"], "the call to double is gone");
+    assert.deepEqual(await out("CodeFile", "math.ts"), ["CONTAINS add", "CONTAINS double", "CONTAINS triple"]);
+    assert.deepEqual(await out("CodeFile", "app.ts"), ["CONTAINS run", "IMPORTS triple"]);
+    assert.deepEqual(await out("CodeFunction", "Calculator.twice"), ["CALLS double"]);
+    assert.equal((await index())?.["commit"], second);
+    // run → triple in, run → double out; app.ts imports triple, not double; math.ts contains triple; triple's two calls.
+    assert.equal(result.changes.unlinked, 2);
+  });
+
+  it("records a pass that failed, and waits for the head to move before trying again", async () => {
+    const gone = pathToFileURL(join(root, "acme", "missing")).href;
+    await once("repo", "graph/create-node", { node_type: "Repository", node_data: { url: gone, name: "missing", head: "0".repeat(40) } });
+    assert.deepEqual(await pending(), { ingest: [gone] });
+    const [result] = await check();
+    assert.equal(result.indexed, false);
+    assert.ok(result.problem, JSON.stringify(result));
+    const idx = await index(gone);
+    assert.equal(idx?.["failed"], "0".repeat(40));
+    assert.ok(idx?.["problem"]);
+    assert.deepEqual(await pending(), { ingest: [] }, "not tried again at the same head");
+  });
+
+  it("drops a repository's index when the repository leaves the box", async () => {
+    const [repo] = await find("Repository", { url: REPO });
+    await once("leave", "graph/delete-node", { ref_id: repo!.ref_id, reason: "left its last workspace" });
+    for (let i = 0; i < 400; i++) {
+      if (!(await everything([...TYPES, "CodeIndex"])).length) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.fail("the repository's index is still in the graph");
+  });
+});
