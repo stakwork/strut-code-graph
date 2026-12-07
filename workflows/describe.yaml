@@ -1,0 +1,65 @@
+description: Describe a repo's code, so it is found by what it does.
+input:
+  url:
+    type: string
+    description: The repository's url
+params:
+  # The model that writes the descriptions: any name strut's llm step takes.
+  model: sonnet
+  # The most files one run describes. A run that leaves some says how many.
+  max_files: 100
+steps:
+  # What a good description is: a page, so it is changed with no release.
+  - id: page
+    type: context/concept
+    config:
+      name: Code Descriptions
+      tool: ""
+  - id: prompts
+    type: prompts
+    config:
+      url: "{{ input.url }}"
+      instructions: "{{ page.text }}"
+      max_files: "{{ params.max_files }}"
+  # One call for each prompt. A call that fails twice is logged and left
+  # out: what it asked about waits for the next run.
+  - id: ask
+    type: foreach
+    config:
+      items: "{{ prompts.prompts }}"
+      concurrency: 4
+      body:
+        id: call
+        type: llm
+        config:
+          prompt: "{{ $current }}"
+          model: "{{ params.model }}"
+          schema:
+            type: object
+            properties:
+              descriptions:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    n: { type: integer }
+                    description: { type: string }
+                  required: [n, description]
+                  additionalProperties: false
+            required: [descriptions]
+            additionalProperties: false
+        options:
+          retry: { max: 1, delayMs: 2000 }
+          onError:
+            id: failed
+            type: log
+            config:
+              level: warn
+              message: "A description call failed: {{ $error.message }}"
+  - id: descriptions
+    type: descriptions
+    config:
+      asked: "{{ prompts.asked }}"
+      answers: "{{ ask }}"
+      files: "{{ prompts.files }}"
+      left: "{{ prompts.left }}"

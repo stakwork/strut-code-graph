@@ -21,7 +21,7 @@ attributes:
 key_spec: code_id
 index: [name, path]
 title_key: name
-# Found by name and path for now. A description, and a vector for it, come with the describe pass.
+# Found by name and path, and from its file. It has no description and no vector.
 embed: false
 edges:
   - [CALLS, CodeFunction]

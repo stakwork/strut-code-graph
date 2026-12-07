@@ -18,10 +18,15 @@ attributes:
   # Of the links out of it, written once they are in the graph: what tells
   # the next pass they are in place.
   links: ?string
+  # What it is and does, in a sentence or a few: written by the `describe`
+  # workflow's model from the code, and searched with the name and path.
+  description: ?string
+  # The `hash` the description was written for: it is written again once the
+  # two differ.
+  described: ?string
 key_spec: code_id
 index: [name, path]
 title_key: name
-# Found by name and path for now. A description, and a vector for it, come with the describe pass.
-embed: false
+# Found by meaning as well as by name: its name, path and description are embedded.
 edges:
   - [IMPLEMENTS, CodeClass]
