@@ -50,12 +50,15 @@ const MOST = 400;
 
 /**
  * What describing a repository costs at the workflow's default model, in
- * dollars for each million bytes of its files, as measured: this package's
- * own eight files, 86 KB, cost $0.149 on 2026-12-08 (`sonnet`), $1.74 a
- * megabyte. A person turning descriptions on sees the first pass's cost
- * from it; later passes describe only what changed.
+ * dollars for each million bytes of its files, as measured: stakwork/stadeum
+ * on peel, 13.0 MB indexed, 265 files described in three runs for $4.06 on
+ * 2026-12-08 (`sonnet`), $0.31 a megabyte. A small repository costs more
+ * for each megabyte (this package's own 86 KB: $0.149, $1.74 a megabyte),
+ * since every file's prompt carries the page, so its estimate reads low by
+ * cents. A person turning descriptions on sees the first pass's cost from
+ * it; later passes describe only what changed.
  */
-export const COST_PER_MB = 1.8;
+export const COST_PER_MB = 0.35;
 
 /** What the first pass over `bytes` of files costs, in dollars, to the cent. */
 export const estimate = (bytes: number) => Math.round((bytes / 1_000_000) * COST_PER_MB * 100) / 100;
