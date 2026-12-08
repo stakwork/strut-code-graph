@@ -1,4 +1,7 @@
 type_description: A source file of one of the box's repositories. Kept by the stadeum/code-graph package from the repository's indexed commit; the text itself stays in git, at `path`.
+# The index's own domain. A search that names one of its types reads only
+# code, and a search for anything else does not read through it.
+domain: code
 attributes:
   # Its identity: a hash of the repository's address and of its type, path
   # and name. No line number, so it stays the same when code above it moves.

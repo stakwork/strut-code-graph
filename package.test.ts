@@ -304,6 +304,13 @@ describe("what the model is asked to describe", () => {
     assert.deepEqual(Object.keys(DESCRIBED).sort(), ["CodeClass", "CodeDataModel", "CodeEndpoint", "CodeFile", "CodeFunction", "CodePage"]);
   });
 
+  it("puts every type in the `code` domain, so a search by type reads only code and other searches do not read through it", async () => {
+    for (const type of [...TYPES, "CodeIndex"]) {
+      const yaml = await readFile(join(HERE, "graph", `${type}.yaml`), "utf8");
+      assert.match(yaml, /^domain: code$/m, type);
+    }
+  });
+
   it("has search read the description of every type that gets one: strut searches a type's `index` fields and no others", async () => {
     for (const type of TYPES) {
       const yaml = await readFile(join(HERE, "graph", `${type}.yaml`), "utf8");

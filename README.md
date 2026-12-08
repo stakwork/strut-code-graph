@@ -47,6 +47,11 @@ Every one has `code_id` (its identity), `repo` (the repository's address),
 parser's variables, import blocks, directories and libraries are not
 indexed.
 
+All of them are in the graph domain `code`, not the default `entity`. So a
+search that names one of these types reads only code, and a search for
+another type does not read through it. An untyped search still reads
+everything.
+
 Links: a file `CONTAINS` what is in it and `IMPORTS` what it imports; a
 function or a test `CALLS` functions, requests and endpoints; an endpoint's
 `HANDLER` is a function; a class `IMPLEMENTS` a trait; a page `RENDERS`

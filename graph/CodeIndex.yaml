@@ -1,4 +1,7 @@
 type_description: How far the index of one repository's code has come, as the commit its CodeFile, CodeFunction and other Code nodes are of. One for each repository, by its address. Kept by the stadeum/code-graph package.
+# The index's own domain. A search that names one of its types reads only
+# code, and a search for anything else does not read through it.
+domain: code
 attributes:
   # The repository's address: its Repository node's `url`.
   repo: string
