@@ -788,6 +788,8 @@ export interface Status {
   /** The commit its descriptions are of. */
   described?: string;
   bytes?: number;
+  /** How many files its index holds: what describing them costs goes by. */
+  files?: number;
   spent?: number;
 }
 
@@ -800,7 +802,14 @@ export const statusOf = (url: string, i: Index | undefined): Status => {
 export async function statuses(ctx: Ctx, urls?: string[]): Promise<Status[]> {
   const index = await indexes(ctx);
   const repos = (await repositories(ctx)).map((r) => r.url).filter((u) => !urls?.length || urls.includes(u));
-  return repos.sort().map((url) => statusOf(url, index.get(url)));
+  return Promise.all(repos.sort().map((url) => withFiles(ctx, statusOf(url, index.get(url)))));
+}
+
+/** A status with how many files its index holds, counted in the graph, once it holds some. */
+export async function withFiles(ctx: Ctx, s: Status): Promise<Status> {
+  if (!s.commit) return s;
+  const { total } = await graph<{ total?: number }>(ctx, "find", { node_type: FILE, where: { repo: s.url }, limit: 1, count: true });
+  return typeof total === "number" ? { ...s, files: total } : s;
 }
 
 /**
@@ -829,5 +838,5 @@ export async function settings(ctx: Ctx, cfg: { repository: string; index?: bool
   }
   if (!index && !Object.keys(set).length) return statusOf(url, undefined);
   if (Object.keys(set).length || unset.length) await record(ctx, url, index, set, unset);
-  return statusOf(url, (await indexes(ctx)).get(url));
+  return withFiles(ctx, statusOf(url, (await indexes(ctx)).get(url)));
 }

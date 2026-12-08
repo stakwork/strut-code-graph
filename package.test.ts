@@ -332,12 +332,11 @@ describe("a person's settings for a repository", () => {
     assert.equal(next(all.filter((i) => !/\/[bc]$/.test(i.repo))), undefined);
   });
 
-  it("says what a first pass costs from the size of the files: $0.35 a megabyte, to the cent", () => {
+  it("says what a first pass costs from how many files it describes: $0.02 a file, to the cent", () => {
     assert.equal(estimate(0), 0);
-    assert.equal(estimate(86_000), 0.03);
-    // stakwork/stadeum's 13.0 MB, which cost $4.06.
-    assert.equal(estimate(12_997_237), 4.55);
-    assert.equal(estimate(25_000_000), 8.75);
+    assert.equal(estimate(8), 0.16, "this package's 8 files, which cost $0.149");
+    assert.equal(estimate(265), 5.3, "stakwork/stadeum's 265, which cost $4.06");
+    assert.equal(estimate(1_841), 36.82, "stakwork/strut's 1,841, which cost $39.57");
   });
 });
 
@@ -903,7 +902,8 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.equal(r!["described"], idx?.["commit"], "the person's own run described it at this commit");
     const bytes = [MATH_2, CALC, APP_2, NAMES].reduce((sum, t) => sum + Buffer.byteLength(t), 0);
     assert.equal(r!["bytes"], bytes, "the indexed files, from git: node_modules is left out");
-    assert.equal(r!["estimate"], Math.round((bytes / 1e6) * 0.35 * 100) / 100);
+    assert.equal(r!["files"], 4, "its CodeFile nodes, counted");
+    assert.equal(r!["estimate"], 0.08, "4 files at $0.02");
   });
 
   it("describes on its schedule only a repository a person turned descriptions on for, until it is described at its index's commit", async () => {

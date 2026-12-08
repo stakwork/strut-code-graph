@@ -13,6 +13,7 @@ export const status = z.object({
   problem: z.string().optional(),
   described: z.string().optional().describe("The commit its descriptions are of"),
   bytes: z.number().optional().describe("The size of the files indexed"),
-  estimate: z.number().optional().describe("What describing them all would cost, in dollars, at the default model"),
+  files: z.number().optional().describe("How many files the index holds"),
+  estimate: z.number().optional().describe("What describing them all would cost, in dollars, at the default model: a cost for each file"),
   spent: z.number().optional().describe("What its descriptions have cost so far, in dollars"),
 });

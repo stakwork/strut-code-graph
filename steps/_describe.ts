@@ -49,19 +49,20 @@ const FILE_MOST = 1200;
 const MOST = 400;
 
 /**
- * What describing a repository costs at the workflow's default model, in
- * dollars for each million bytes of its files, as measured: stakwork/stadeum
- * on peel, 13.0 MB indexed, 265 files described in three runs for $4.06 on
- * 2026-12-08 (`sonnet`), $0.31 a megabyte. A small repository costs more
- * for each megabyte (this package's own 86 KB: $0.149, $1.74 a megabyte),
- * since every file's prompt carries the page, so its estimate reads low by
- * cents. A person turning descriptions on sees the first pass's cost from
- * it; later passes describe only what changed.
+ * What describing one file costs at the workflow's default model, in
+ * dollars: a call for each file, its prompt the page and the file. Measured
+ * on 2026-12-08 (`sonnet`, first passes on peel): stakwork/strut 1,841 files
+ * $39.57 ($0.021 a file), stakwork/stadeum 265 files $4.06 ($0.015), and
+ * this package's 8 files $0.149 ($0.019). The same passes by size ran from
+ * $0.31 to $1.74 a megabyte, so the count of files is what tells. A person
+ * turning descriptions on sees the first pass's cost from it; later passes
+ * describe only what changed.
  */
-export const COST_PER_MB = 0.35;
+export const COST_PER_FILE = 0.02;
 
-/** What the first pass over `bytes` of files costs, in dollars, to the cent. */
-export const estimate = (bytes: number) => Math.round((bytes / 1_000_000) * COST_PER_MB * 100) / 100;
+/** What the first pass over `files` indexed files costs, in dollars, to the
+ *  cent (half a cent up, as floating point can land just under it). */
+export const estimate = (files: number) => Math.round(files * COST_PER_FILE * 100 + 1e-9) / 100;
 
 /**
  * The repository a scheduled `describe` takes next: one whose descriptions
