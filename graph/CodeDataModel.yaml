@@ -6,6 +6,10 @@ domain: code
 # would crowd out everything else a graph holds. Every type of the domain
 # says so, which lets such a search skip the domain's index altogether.
 untyped_search: false
+# An index of git, which can always be built again: a delete removes the
+# node for good, so nothing piles up when code is removed or a repository
+# leaves, and nothing is kept to restore.
+erase_on_delete: true
 attributes:
   # Its identity: a hash of the repository's address and of its type, path
   # and name. No line number, so it stays the same when code above it moves.

@@ -310,6 +310,8 @@ describe("what the model is asked to describe", () => {
       assert.match(yaml, /^domain: code$/m, type);
       // Every type of the domain, or an untyped search still reads its index.
       assert.match(yaml, /^untyped_search: false$/m, type);
+      // An index of git: a deleted node is gone, not hidden.
+      assert.match(yaml, /^erase_on_delete: true$/m, type);
     }
   });
 
@@ -486,6 +488,9 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
   /** The types of what a search finds for a word when it names no type, or names a domain. */
   const found = async (q: string, domains?: string) =>
     [...new Set(((await once("search", "graph/graph-search", { q, limit: 50, ...(domains ? { domains } : {}) })) as Array<{ node_type: string }>).map((hit) => hit.node_type))].sort();
+  /** The names a search finds among one type's nodes when it is shown deleted ones too. */
+  const withDeleted = async (q: string, type: string) =>
+    ((await once("search", "graph/graph-search", { q, type, limit: 50, include_deleted: true })) as Array<{ name: string }>).map((hit) => hit.name).sort();
   const promptOf = (path: string) => prompts.find((p) => p.includes(`\nFile: ${path}.`)) ?? assert.fail(`no call for ${path}`);
   /** What a call asked for, as its numbered lines. */
   const askedIn = (prompt: string) => (prompt.split("Describe each of these, by its number:")[1] ?? "").trim().split("\n\n")[0]!.split("\n");
@@ -702,6 +707,9 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     const double = await one("CodeFunction", "double");
     assert.equal(double.ref_id, refs["double"]);
     assert.equal((await find("CodeFunction", { repo: REPO })).some((n) => n.properties["name"] === "unused"), false);
+    // Erased, not hidden: a read that shows deleted nodes finds nothing of it.
+    assert.deepEqual(await withDeleted("unused", "CodeFunction"), []);
+    assert.deepEqual(await withDeleted("double", "CodeFunction"), ["double"]);
     // Untouched files' nodes are as they were.
     assert.equal((await one("CodeFunction", "Calculator.plus")).ref_id, refs["Calculator.plus"]);
 
@@ -749,7 +757,10 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     const [repo] = await find("Repository", { url: REPO });
     await once("leave", "graph/delete-node", { ref_id: repo!.ref_id, reason: "left its last workspace" });
     for (let i = 0; i < 400; i++) {
-      if (!(await everything([...TYPES, "CodeIndex"])).length) return;
+      if (!(await everything([...TYPES, "CodeIndex"])).length) {
+        assert.deepEqual(await withDeleted("double", "CodeFunction"), [], "nothing is left hidden either");
+        return;
+      }
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.fail("the repository's index is still in the graph");
