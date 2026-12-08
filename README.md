@@ -47,6 +47,14 @@ Every one has `code_id` (its identity), `repo` (the repository's address),
 parser's variables, import blocks, directories and libraries are not
 indexed.
 
+All of them are in the graph domain `code`, not the default `entity`, and
+all declare `untyped_search: false`. So a search that names one of these
+types, or the `code` domain, reads only code; a search that names another
+type does not read through it; and a search that names no type leaves code
+out, so a repository's thousands of names do not crowd out everything else.
+`untyped_search` and `erase_on_delete` each need a strut that has them
+(stakwork/strut#1124 and #1125): an older one refuses the package.
+
 Links: a file `CONTAINS` what is in it and `IMPORTS` what it imports; a
 function or a test `CALLS` functions, requests and endpoints; an endpoint's
 `HANDLER` is a function; a class `IMPLEMENTS` a trait; a page `RENDERS`
@@ -77,7 +85,7 @@ punctuation taken out, and `fooBar` and `foo_bar` are two functions.
    person the run is, and runs `stakgraph --json graph .` in it.
 3. It reads the nodes the graph holds for the repository and writes the
    difference: a new node is created, one whose `hash` or lines changed is
-   updated, one that is gone is deleted.
+   updated, one that is gone is erased.
 4. Links are compared only for nodes whose `links` hash changed. That hash
    is written after the links are, so a pass that died half way is finished
    by the next one.
@@ -85,6 +93,12 @@ punctuation taken out, and `fooBar` and `foo_bar` are two functions.
 
 A node's identity has no line number, so code that only moved keeps its
 node. A pass over an unchanged commit writes nothing.
+
+A deleted node is removed for good, not hidden: every type declares
+`erase_on_delete: true`, since the index can always be built again from
+git. So nothing piles up when code is removed or a repository leaves. A
+repository put back is indexed from nothing, and its descriptions are
+written again.
 
 A pass that fails is recorded on `CodeIndex` (`failed`, `problem`) and is
 not tried again until the repository's head moves.

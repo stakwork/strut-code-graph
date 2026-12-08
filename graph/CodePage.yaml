@@ -1,4 +1,15 @@
 type_description: A page of a web or mobile app in one of the box's repositories, named by its route. Kept by the stadeum/code-graph package from the repository's indexed commit; the text itself stays in git, at `path`, lines `start` to `end`.
+# The index's own domain. A search that names one of its types reads only
+# code, and a search for anything else does not read through it.
+domain: code
+# Left out of a search that names no type or domain: a repository's code
+# would crowd out everything else a graph holds. Every type of the domain
+# says so, which lets such a search skip the domain's index altogether.
+untyped_search: false
+# An index of git, which can always be built again: a delete removes the
+# node for good, so nothing piles up when code is removed or a repository
+# leaves, and nothing is kept to restore.
+erase_on_delete: true
 attributes:
   # Its identity: a hash of the repository's address and of its type, path
   # and name. No line number, so it stays the same when code above it moves.
@@ -23,7 +34,9 @@ attributes:
   # two differ.
   described: ?string
 key_spec: code_id
-index: [name, path]
+# What search reads, as words and (where the type is embedded) as a vector.
+# `description` has to be here: strut searches these fields and no others.
+index: [name, path, description]
 title_key: name
 # Found by meaning as well as by name: its name, path and description are embedded.
 edges:

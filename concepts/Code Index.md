@@ -10,14 +10,19 @@ it up to each repository's newest commit within the half hour.
 
 It is an index, not a copy. A node says where its code is and holds none
 of it. To read the code, check the repository out (`git_checkout`, by its
-https URL) and open the node's `path` at lines `start` to `end`.
+https URL) at the commit the index is of, and open the node's `path` at
+lines `start` to `end`. That commit is `commit` on the repository's
+`CodeIndex` node: pass it as the checkout's `ref`. The default branch may
+have moved on since, and the lines with it.
 
 ## Finding code
 
-Search the graph by what the code does, or by a name or a path. A file, a
-class, a data type, an endpoint and a page are found by meaning, from
-their descriptions. A function is found by its name, by words in its
-description, and from its file or from what calls it.
+Search the graph by what the code does, or by a name or a path, and say
+which type you want (`CodeFile`, `CodeFunction`) or name the domain
+`code`. A search that names neither does not find code at all. A file, a class, a data type, an endpoint and a
+page are found by meaning, from their descriptions. A function is found
+by its name, by words in its description, and from its file or from what
+calls it.
 
 From a node, its links say more than a text search does:
 
