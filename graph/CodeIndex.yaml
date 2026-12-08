@@ -26,9 +26,10 @@ attributes:
   problem: ?string
   # The size of the files indexed, in bytes: what describing them costs.
   bytes: ?int
-  # A person's settings. Its code is indexed unless `off`, and described as
-  # it changes only with `describe`, which spends on a model.
-  off: ?boolean
+  # A person's settings, each off until they turn it on: its code is indexed
+  # with `indexing`, and described as it changes with `describe`, which
+  # spends on a model.
+  indexing: ?boolean
   describe: ?boolean
   # The commit its descriptions are of, and what they have cost, in dollars.
   described: ?string

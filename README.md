@@ -1,9 +1,9 @@
 # strut-code-graph
 
-An index of the code in your box's repositories, kept in strut's graph and
-brought up to date with every commit: files, functions, classes, data
-types, endpoints, requests, pages and tests, and what contains, imports and
-calls what.
+An index of the code in the box's repositories a person turns it on for,
+kept in strut's graph and brought up to date with every commit: files,
+functions, classes, data types, endpoints, requests, pages and tests, and
+what contains, imports and calls what.
 
 It is an index over git, not a copy of it. A node says where a piece of code
 is (its repository, path and lines) and carries a hash of its text. The text
@@ -21,7 +21,7 @@ text. Strut writes the graph.
 | `graph/CodeFile.yaml` … `CodeTest.yaml` | Eight graph types for a repository's code, and the links between them |
 | `graph/CodeIndex.yaml` | How far one repository's index has come: the commit it is of, or the commit a pass failed on and why; and a person's two settings for it (below) |
 | `workflows/check.yaml` | Every 15 minutes (`schedules:` in `strut.yaml`): `pending`, then `forget` on each repository whose index was turned off and `ingest` on each one it names |
-| `workflows/ingest.yaml` | One repository, brought up to its head. Its `params` say which paths are left out and the largest file parsed |
+| `workflows/ingest.yaml` | One repository, brought up to its head. Its `params` say which paths are left out, the largest file parsed, and the most parsed in one repository |
 | `workflows/forget.yaml` | Started when a `Repository` is deleted (`on:` in `strut.yaml`): its index goes with it |
 | `workflows/describe.yaml` | Writes a description for each file and for what is in it, with a model. Every 15 minutes for a repository whose descriptions are on, or run by a person for any one (below) |
 | `concepts/Code Index.md` | The `Code Index` page: what the index holds and how to get from a node to its code, for a person or an agent |
@@ -80,10 +80,13 @@ punctuation taken out, and `fooBar` and `foo_bar` are two functions.
 
 ## How a pass works
 
-1. `pending` lists the repositories whose `head` (on their `Repository`
-   node) is not the commit their `CodeIndex` is of.
+1. `pending` lists the repositories a person turned the index on for
+   whose `head` (on their `Repository` node) is not the commit their
+   `CodeIndex` is of.
 2. `ingest` checks that commit out with strut's `git/checkout`, as the
-   person the run is, and runs `stakgraph --json graph .` in it.
+   person the run is, and measures it from git's own listing: the files
+   not left out and under `max_file_size`. Over `max_repo_size` (100 MB) it
+   stops there (below). Otherwise it runs `stakgraph --json graph .` in it.
 3. It reads the nodes the graph holds for the repository and writes the
    difference: a new node is created, one whose `hash` or lines changed is
    updated, one that is gone is erased.
@@ -103,6 +106,21 @@ written again.
 
 A pass that fails is recorded on `CodeIndex` (`failed`, `problem`) and is
 not tried again until the repository's head moves.
+
+The size limit is there because the parser holds a repository's whole
+graph at once, and strut reads it as one string, so a pass over something
+the size of an operating system's source (Android's frameworks/base:
+1.4 GB and over 45,000 files) would take the server's memory. Measured
+with stakgraph v0.4.425 (2026-12-08): strut's 31 MB parsed in 111 s and
+took 0.80 GB at its peak, hive's 45 MB in 207 s and 1.06 GB, about 19 MB
+of memory for each MB of files. So the limit is about 2 GB for the
+parser, and frameworks/base would want some 27 GB. Such a repository
+fails with `problem` "too large to index", which the Code app shows under
+its switch. The limit counts every file not left out, code or not, since a
+person can see that number in git and nothing guesses which files the
+parser reads. Raise `max_repo_size` in `ingest`'s params to index one
+anyway, on a server with the memory for it. The checkout is made before
+the limit is checked, so a repository over it is still fetched once.
 
 ## Descriptions
 
@@ -148,10 +166,12 @@ Two settings for each repository, on its `CodeIndex` node, which
 stadeum/code's app shows in a repository's settings (`indexes` reads them
 with what the index holds, `settings` changes them, as the person):
 
-- **Index**, on unless a person turns it off (`off`). Turned off, the next
-  `check` takes the repository's index out of the graph, descriptions and
-  all, and keeps the `CodeIndex` with the setting. Turned on again, the
-  next `check` indexes it from nothing.
+- **Index**, off until a person turns it on (`indexing`). Turned on, the
+  next `check` indexes the repository. Turned off, the next `check` takes
+  its index out of the graph, descriptions and all, and keeps the
+  `CodeIndex`. Off by default because a box's repositories are not all
+  code anyone wants indexed (a fork of an operating system), and a pass
+  takes a checkout, a parse and the graph's room.
 - **Descriptions**, off unless a person turns them on (`describe`), and
   only for an indexed repository. `indexes` says what a first pass would
   cost (`estimate`, from `bytes`, the size of the files indexed, which

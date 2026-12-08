@@ -8,6 +8,9 @@ params:
   exclude: ["**/node_modules/**", "**/vendor/**", "**/dist/**", "**/.next/**", "**/target/**"]
   # The largest file parsed, in bytes.
   max_file_size: 2000000
+  # The most parsed in one repository, in bytes: a repository with more is
+  # not parsed, since the parser holds all of it at once.
+  max_repo_size: 100000000
 steps:
   - id: index
     type: ingest
@@ -15,3 +18,4 @@ steps:
       url: "{{ input.url }}"
       exclude: "{{ params.exclude }}"
       max_file_size: "{{ params.max_file_size }}"
+      max_repo_size: "{{ params.max_repo_size }}"

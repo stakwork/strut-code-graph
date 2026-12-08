@@ -2,7 +2,7 @@ description: Every 15 minutes, index each repo whose code changed.
 steps:
   - id: pending
     type: pending
-  # A repository whose index a person turned off: its index goes.
+  # A repository whose index is not turned on and that holds one: it goes.
   - id: forget
     type: foreach
     config:

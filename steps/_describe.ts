@@ -71,7 +71,7 @@ export const estimate = (bytes: number) => Math.round((bytes / 1_000_000) * COST
  */
 export const next = (index: Iterable<Index>): string | undefined =>
   [...index]
-    .filter((i) => i.describe && !i.off && i.commit && i.described !== i.commit && i.describing !== i.commit)
+    .filter((i) => i.describe && i.indexing && i.commit && i.described !== i.commit && i.describing !== i.commit)
     .map((i) => i.repo)
     .sort()[0];
 
