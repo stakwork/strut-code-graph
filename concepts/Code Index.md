@@ -49,7 +49,9 @@ Each has `repo` (the repository's https address), `path`, `name`, and
 type, endpoint and page may have a `description`.
 
 `CodeIndex`, one for each repository by its `repo`, says which `commit`
-the index is of. A repository with none has not been indexed yet, and
-one with `off` is not indexed: a person turned its index off. One with
-`describe` has its code described as it changes; without it, the code
-may have no descriptions, so find it by name and by its links.
+the index is of. Only a repository a person turned the index on for
+(`indexing`) is indexed: one without it has no code in the graph, so read
+it from git instead. `failed` is a commit it could not be indexed at, and
+`problem` why. One with `describe` has its code described as it
+changes; without it, the code may have no descriptions, so find it by
+name and by its links.

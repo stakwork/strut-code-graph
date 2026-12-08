@@ -3,7 +3,7 @@ import { z } from "strut";
 /** One repository's code index as `indexes` and `settings` answer it. */
 export const status = z.object({
   url: z.string(),
-  index: z.boolean().describe("Its code is indexed: on unless a person turned it off"),
+  index: z.boolean().describe("Its code is indexed: off unless a person turned it on"),
   describe: z.boolean().describe("Its code is described as it changes: off unless a person turned it on"),
   commit: z.string().optional().describe("The commit its index is of"),
   at: z.string().optional().describe("When that pass ended"),

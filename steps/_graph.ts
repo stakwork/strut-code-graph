@@ -205,8 +205,8 @@ export interface Index {
   links?: number;
   failed?: string;
   problem?: string;
-  /** Its code is not indexed: a person turned it off. */
-  off?: boolean;
+  /** Its code is indexed: a person turned it on. */
+  indexing?: boolean;
   /** Its code is described as it changes: a person turned it on. */
   describe?: boolean;
   /** The commit its descriptions are of: every node described there. */
@@ -233,7 +233,7 @@ const toIndex = (n: Found): Index => {
     links: num(p["link_count"]),
     failed: text(p["failed"]),
     problem: text(p["problem"]),
-    off: p["off"] === true || undefined,
+    indexing: p["indexing"] === true || undefined,
     describe: p["describe"] === true || undefined,
     described: text(p["described"]),
     describing: text(p["describing"]),
@@ -564,30 +564,49 @@ export interface Ingested {
 }
 
 /**
- * Bring one repository's index up to its head. Nothing to do when it is
- * there already. A pass that fails is recorded on the repository's
- * `CodeIndex` with the commit it failed on, and answered, not thrown: the
- * check goes on to the next repository, and this one waits for its head to
- * move.
+ * The most a pass parses, in bytes: the files of a checkout that are not
+ * left out, each under the largest file parsed. The parser holds the whole
+ * repository's graph at once, and strut reads it as one string, so a
+ * repository far over this (an operating system's source) would take the
+ * server's memory. Measured (stakgraph v0.4.425, 2026-12-08): strut's 31 MB
+ * parsed in 111 s and took 0.80 GB at its peak; hive's 45 MB, 207 s and
+ * 1.06 GB. About 19 MB of memory for each MB of files, so this is about
+ * 2 GB.
  */
-export async function ingest(ctx: Ctx, cfg: { url: string; exclude?: string[]; max_file_size?: number; again?: boolean }): Promise<Ingested> {
+export const MAX_REPO_SIZE = 100_000_000;
+
+/**
+ * Bring one repository's index up to its head. Nothing to do when it is
+ * there already, or when its index is not turned on. A pass that fails is
+ * recorded on the repository's `CodeIndex` with the commit it failed on,
+ * and answered, not thrown: the check goes on to the next repository, and
+ * this one waits for its head to move. A repository over `max_repo_size`
+ * fails so, before the parser is run.
+ */
+export async function ingest(ctx: Ctx, cfg: { url: string; exclude?: string[]; max_file_size?: number; max_repo_size?: number; again?: boolean }): Promise<Ingested> {
   const started = Date.now();
   const url = cfg.url;
   const repo = (await repositories(ctx)).find((r) => r.url === url);
   if (!repo) throw new Error(`${url} is not one of the box's repositories`);
   const index = (await indexes(ctx)).get(url);
-  if (index?.off) return { url, indexed: false, why: "its index is turned off" };
+  if (!index?.indexing) return { url, indexed: false, why: "its index is not turned on" };
   if (!repo.head) return { url, indexed: false, why: "its head is not known yet" };
-  if (!cfg.again && index?.commit === repo.head) return { url, commit: repo.head, indexed: false, why: "already indexed at this commit" };
+  if (!cfg.again && index.commit === repo.head) return { url, commit: repo.head, indexed: false, why: "already indexed at this commit" };
+  const exclude = cfg.exclude ?? EXCLUDE;
+  const maxFileSize = cfg.max_file_size ?? MAX_FILE_SIZE;
+  const maxRepoSize = cfg.max_repo_size ?? MAX_REPO_SIZE;
   try {
     const checkout = await strut<{ path: string }>(ctx, "git/checkout", { repo: url, ref: repo.head });
-    const parsed = await parse(ctx, checkout.path, { exclude: cfg.exclude ?? EXCLUDE, maxFileSize: cfg.max_file_size ?? MAX_FILE_SIZE });
+    const files = await filesOf(ctx, checkout.path);
+    const size = files && parsedSize(files, exclude, maxFileSize);
+    if (size !== undefined && size > maxRepoSize) throw new Error(`too large to index: ${sizeText(size)} of files, over the ${sizeText(maxRepoSize)} limit`);
+    const parsed = await parse(ctx, checkout.path, { exclude, maxFileSize });
     const want = wanted(url, parsed);
     const have = await held(ctx, url);
     const changes = await apply(ctx, have, plan(want, have));
     let links = 0;
     for (const w of want.values()) links += w.out.length;
-    const bytes = await sizeOf(ctx, checkout.path, [...want.values()].filter((w) => w.type === FILE).map((w) => String(w.data["path"])));
+    const bytes = files && sizeOf(files, [...want.values()].filter((w) => w.type === FILE).map((w) => String(w.data["path"])));
     await record(
       ctx,
       url,
@@ -609,39 +628,86 @@ export async function ingest(ctx: Ctx, cfg: { url: string; exclude?: string[]; m
 }
 
 /**
- * The size of a checkout's files, in bytes, from git's own listing: what
- * describing them would hand to a model. Unknown when git cannot say.
+ * A checkout's files and their sizes in bytes, from git's own listing
+ * (`git ls-tree -r -l HEAD`), by path. A submodule, which has no size, is
+ * not one. Unknown when git cannot say.
  */
-async function sizeOf(ctx: Ctx, cwd: string, paths: string[]): Promise<number | undefined> {
+async function filesOf(ctx: Ctx, cwd: string): Promise<Map<string, number> | undefined> {
   const shell = ctx.services?.shell;
-  if (!shell || !paths.length) return paths.length ? undefined : 0;
+  if (!shell) return undefined;
   try {
-    const out = await shell({ cmd: "git", args: ["ls-tree", "-r", "-l", "HEAD"], cwd, timeoutMs: 60_000, maxOutputChars: 2 ** 28 });
+    // -z: a path as it is, never quoted.
+    const out = await shell({ cmd: "git", args: ["ls-tree", "-r", "-l", "-z", "HEAD"], cwd, timeoutMs: 60_000, maxOutputChars: 2 ** 28 });
     if (out.code !== 0 || out.truncated) return undefined;
-    const wanted = new Set(paths);
-    let bytes = 0;
-    // `<mode> blob <object> <size>\t<path>`: a submodule's size is `-`.
-    for (const line of out.stdout.split("\n")) {
-      const tab = line.indexOf("\t");
-      const size = Number(line.slice(0, tab).trim().split(/\s+/)[3]);
-      if (tab > 0 && wanted.has(line.slice(tab + 1)) && Number.isFinite(size)) bytes += size;
-    }
-    return bytes;
+    return filesIn(out.stdout);
   } catch {
     return undefined;
   }
 }
 
+/** `git ls-tree -r -l -z`'s entries, `<mode> <type> <object> <size>\t<path>`, as each file's size by path. */
+export function filesIn(listing: string): Map<string, number> {
+  const files = new Map<string, number>();
+  for (const entry of listing.split("\0")) {
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const [, type, , size] = entry.slice(0, tab).trim().split(/\s+/);
+    const bytes = Number(size);
+    if (type === "blob" && Number.isFinite(bytes)) files.set(entry.slice(tab + 1), bytes);
+  }
+  return files;
+}
+
+/** A glob as the parser's `--exclude` reads it: `**` any number of directories, `*` and `?` within one. */
+export function globRe(glob: string): RegExp {
+  let re = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i]!;
+    if (glob.startsWith("**/", i)) {
+      re += "(?:.*/)?";
+      i += 2;
+    } else if (glob.startsWith("/**", i) && i + 3 === glob.length) {
+      re += "(?:/.*)?";
+      i += 2;
+    } else if (glob.startsWith("**", i)) {
+      re += ".*";
+      i += 1;
+    } else if (c === "*") re += "[^/]*";
+    else if (c === "?") re += "[^/]";
+    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/** The bytes a pass would parse: every file not left out and under the largest file parsed. */
+export function parsedSize(files: Map<string, number>, exclude: string[], maxFileSize: number): number {
+  const out = exclude.map(globRe);
+  let bytes = 0;
+  for (const [path, size] of files) if (size <= maxFileSize && !out.some((re) => re.test(path))) bytes += size;
+  return bytes;
+}
+
+/** The size of the files indexed, in bytes: what describing them would hand to a model. */
+function sizeOf(files: Map<string, number>, paths: string[]): number {
+  let bytes = 0;
+  for (const path of paths) bytes += files.get(path) ?? 0;
+  return bytes;
+}
+
+/** A size as a person reads it: megabytes, or kilobytes under one. */
+const sizeText = (bytes: number) =>
+  bytes >= 1_000_000 ? `${Math.round(bytes / 1_000_000).toLocaleString("en-US")} MB` : `${Math.max(1, Math.round(bytes / 1_000)).toLocaleString("en-US")} KB`;
+
 /**
  * Take a repository's index out of the graph: every node, and how far it
  * had come. For a repository that left the box its `CodeIndex` goes too;
  * for one still here whose index was turned off it stays, with what a
- * person set on it, so the setting holds.
+ * person set on it.
  */
 export async function forget(ctx: Ctx, url: string): Promise<{ url: string; removed: number }> {
   const have = [...(await held(ctx, url)).values()];
   const index = (await indexes(ctx)).get(url);
-  const stays = index?.off && (await repositories(ctx)).some((r) => r.url === url);
+  const stays = (await repositories(ctx)).some((r) => r.url === url);
   const reason = stays ? "its index was turned off" : "its repository left the box";
   for (const h of have) await graph(ctx, "delete-node", { ref_id: h.ref_id, reason });
   if (index && stays) {
@@ -655,19 +721,28 @@ export async function forget(ctx: Ctx, url: string): Promise<{ url: string; remo
 const keyOf = (attribute: string): keyof Index => (attribute === "node_count" ? "nodes" : attribute === "link_count" ? "links" : (attribute as keyof Index));
 
 /**
- * What `check` has to do: the repositories whose head the index is not at,
- * for `ingest` (each with a head, not indexed at it, not already failed at
- * it, and not turned off), and the ones turned off that still hold an
- * index, for `forget`. With some waiting and no parser on this server, none
- * to ingest, and why.
+ * What `check` has to do: the repositories a person turned the index on
+ * for whose head it is not at, for `ingest` (each with a head, not indexed
+ * at it, and not already failed at it), and the ones not turned on that
+ * still hold an index, for `forget`. With some waiting and no parser on
+ * this server, none to ingest, and why.
  */
 export async function pending(ctx: Ctx): Promise<{ ingest: string[]; forget: string[]; waiting?: number; problem?: string }> {
   const repos = await repositories(ctx);
   if (!repos.length) return { ingest: [], forget: [] };
   const index = await indexes(ctx);
-  const forget = repos.filter((r) => index.get(r.url)?.off && (index.get(r.url)?.commit || index.get(r.url)?.failed)).map((r) => r.url).sort();
+  const forget = repos
+    .filter((r) => {
+      const i = index.get(r.url);
+      return i && !i.indexing && (i.commit || i.failed);
+    })
+    .map((r) => r.url)
+    .sort();
   const todo = repos
-    .filter((r) => !index.get(r.url)?.off && r.head && index.get(r.url)?.commit !== r.head && index.get(r.url)?.failed !== r.head)
+    .filter((r) => {
+      const i = index.get(r.url);
+      return i?.indexing && r.head && i.commit !== r.head && i.failed !== r.head;
+    })
     .map((r) => r.url);
   if (!todo.length) return { ingest: [], forget };
   const problem = await parserProblem(ctx);
@@ -680,7 +755,7 @@ export async function pending(ctx: Ctx): Promise<{ ingest: string[]; forget: str
 /** One repository's index as a person sees it, and what they set on it. */
 export interface Status {
   url: string;
-  /** Its code is indexed (the default), and described as it changes (not the default). */
+  /** Its code is indexed, and described as it changes: each off until a person turns it on. */
   index: boolean;
   describe: boolean;
   commit?: string;
@@ -696,8 +771,8 @@ export interface Status {
 }
 
 export const statusOf = (url: string, i: Index | undefined): Status => {
-  const { ref_id: _ref, repo: _repo, off, describe, describing: _run, ...rest } = i ?? ({ ref_id: "", repo: url } as Index);
-  return { url, index: !off, describe: !off && describe === true, ...rest };
+  const { ref_id: _ref, repo: _repo, indexing, describe, describing: _run, ...rest } = i ?? ({ ref_id: "", repo: url } as Index);
+  return { url, index: indexing === true, describe: indexing === true && describe === true, ...rest };
 };
 
 /** Each of the box's repositories' index, or the ones named. */
@@ -708,24 +783,23 @@ export async function statuses(ctx: Ctx, urls?: string[]): Promise<Status[]> {
 }
 
 /**
- * Turn a repository's index, or its descriptions, on or off. An index
- * turned off is taken out of the graph by the next `check`, and its
- * descriptions go with it; turned on again, the next `check` indexes the
- * repository from nothing. Descriptions are written by the scheduled
- * `describe`, which spends on a model: they are off until a person turns
- * them on.
+ * Turn a repository's index, or its descriptions, on or off. Each is off
+ * until a person turns it on. An index turned on is built by the next
+ * `check`; turned off, the next `check` takes it out of the graph, and its
+ * descriptions go with it. Descriptions are written by the scheduled
+ * `describe`, which spends on a model.
  */
 export async function settings(ctx: Ctx, cfg: { repository: string; index?: boolean; describe?: boolean }): Promise<Status> {
   const url = cfg.repository;
   if (!(await repositories(ctx)).some((r) => r.url === url)) throw new Error(`${url} is not one of the box's repositories`);
   const index = (await indexes(ctx)).get(url);
-  const off = cfg.index === undefined ? index?.off === true : !cfg.index;
-  const describe = off ? false : cfg.describe ?? index?.describe === true;
-  if (off && cfg.describe) throw new Error("its code is not indexed: turn its index on to describe it");
+  const indexing = cfg.index ?? index?.indexing === true;
+  const describe = indexing ? cfg.describe ?? index?.describe === true : false;
+  if (!indexing && cfg.describe) throw new Error("its code is not indexed: turn its index on to describe it");
   const set: Record<string, boolean> = {};
   const unset: string[] = [];
   for (const [field, now, was] of [
-    ["off", off, index?.off === true],
+    ["indexing", indexing, index?.indexing === true],
     ["describe", describe, index?.describe === true],
   ] as const) {
     if (now === was) continue;
