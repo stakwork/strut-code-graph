@@ -48,6 +48,17 @@ Every one has `code_id` (its identity), `repo` (the repository's address),
 parser's variables, import blocks, directories and libraries are not
 indexed.
 
+`words` is the name as the words in it, lower case: `subscriptionIdOf` is
+"subscription id of", `Calculator.plus` "calculator plus", `foo_bar` "foo
+bar". Search reads it with the name, since strut's keyword index takes
+`subscriptionIdOf` as one word, and "subscription id" never found it (seen
+on peel, 2026-12-08). It is left off a name that reads the same as words.
+
+A type's searched fields are set when the type is first installed: an
+upgrade adds new attributes but never changes `index`. So a box that had
+0.4.0 or older needs its Code types dropped before 0.5.0 searches `words`,
+and its repositories indexed again.
+
 All of them are in the graph domain `code`, not the default `entity`, and
 all declare `untyped_search: false`. So a search that names one of these
 types, or the `code` domain, reads only code; a search that names another

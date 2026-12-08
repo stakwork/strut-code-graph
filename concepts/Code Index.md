@@ -45,8 +45,10 @@ From a node, its links say more than a text search does:
 | `CodeTest` | A test: its `kind` is unit, integration or e2e |
 
 Each has `repo` (the repository's https address), `path`, `name`, and
-`start` and `end` lines except a file. A file, function, class, data
-type, endpoint and page may have a `description`.
+`start` and `end` lines except a file, numbered as an editor numbers
+them. `words` is the name split into words (`subscriptionIdOf`:
+"subscription id of"), so search finds a name by any word in it. A file,
+function, class, data type, endpoint and page may have a `description`.
 
 `CodeIndex`, one for each repository by its `repo`, says which `commit`
 the index is of. Only a repository a person turned the index on for
