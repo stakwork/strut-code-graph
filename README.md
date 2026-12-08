@@ -19,14 +19,15 @@ text. Strut writes the graph.
 | Part | What |
 | --- | --- |
 | `graph/CodeFile.yaml` … `CodeTest.yaml` | Eight graph types for a repository's code, and the links between them |
-| `graph/CodeIndex.yaml` | How far one repository's index has come: the commit it is of, or the commit a pass failed on and why |
-| `workflows/check.yaml` | Every 15 minutes (`schedules:` in `strut.yaml`): `pending`, then `ingest` on each repository it names |
+| `graph/CodeIndex.yaml` | How far one repository's index has come: the commit it is of, or the commit a pass failed on and why; and a person's two settings for it (below) |
+| `workflows/check.yaml` | Every 15 minutes (`schedules:` in `strut.yaml`): `pending`, then `forget` on each repository whose index was turned off and `ingest` on each one it names |
 | `workflows/ingest.yaml` | One repository, brought up to its head. Its `params` say which paths are left out and the largest file parsed |
 | `workflows/forget.yaml` | Started when a `Repository` is deleted (`on:` in `strut.yaml`): its index goes with it |
-| `workflows/describe.yaml` | Writes a description for each file and for what is in it, with a model. Run by a person, for one repository; on no schedule yet (below) |
+| `workflows/describe.yaml` | Writes a description for each file and for what is in it, with a model. Every 15 minutes for a repository whose descriptions are on, or run by a person for any one (below) |
 | `concepts/Code Index.md` | The `Code Index` page: what the index holds and how to get from a node to its code, for a person or an agent |
 | `concepts/Code Descriptions.md` | The `Code Descriptions` page, under it: what the model is told a good description is. Change the page to change what is written |
 | `steps/pending.ts`, `ingest.ts`, `forget.ts` | The index's three steps |
+| `steps/indexes.ts`, `settings.ts` | Each repository's index as a person sees it, and turning its index or its descriptions on or off: what stadeum/code's app calls |
 | `steps/prompts.ts`, `descriptions.ts` | `describe`'s two: what to ask the model, and writing what it answered |
 | `steps/_graph.ts`, `_describe.ts` | What they share: the types and links kept and a pass; a file cut into prompts and an answer read |
 
@@ -123,11 +124,39 @@ One run describes up to 100 files and says how many are `left`. `params`
 in the workflow set the model (`sonnet`) and that number, and
 `maxRunCostUsd` in `strut.yaml` caps a run at $5.
 
-It is on no schedule: a first pass over a large repository is real money,
-so a person starts it. Measured on this repository's own five source
-files (56 KB), the pass cost $0.15 with `sonnet` and $0.11 with `haiku`,
-about $2.60 and $1.90 for a megabyte of source. After the first pass a
+A first pass over a large repository is real money, so descriptions are
+off until a person turns them on for a repository (next section). Measured
+on this repository's own five source files (56 KB), the pass cost $0.15
+with `sonnet` and $0.11 with `haiku`; on its eight (86 KB, 2026-12-08)
+$0.149 with `sonnet`, $1.74 a megabyte, from which `indexes` says what a
+first pass costs ($1.80 a megabyte, `COST_PER_MB`). After the first pass a
 commit costs what it changed.
+
+With no `url`, as its schedule runs it, `describe` takes the first
+repository whose descriptions are on and that is not described at the
+commit its index is of: one repository a run, so the cap holds for each.
+`descriptions` then records on its `CodeIndex` what the run cost
+(`spent`, added up) and, once no file is left, `described`: the commit the
+descriptions are of. A run whose every call failed records no commit and
+is tried again at the next one; what failed beside answers waits for the
+next commit. With nothing turned on, a run reads one page and the
+`CodeIndex` nodes and asks the model nothing.
+
+## Turning it on and off
+
+Two settings for each repository, on its `CodeIndex` node, which
+stadeum/code's app shows in a repository's settings (`indexes` reads them
+with what the index holds, `settings` changes them, as the person):
+
+- **Index**, on unless a person turns it off (`off`). Turned off, the next
+  `check` takes the repository's index out of the graph, descriptions and
+  all, and keeps the `CodeIndex` with the setting. Turned on again, the
+  next `check` indexes it from nothing.
+- **Descriptions**, off unless a person turns them on (`describe`), and
+  only for an indexed repository. `indexes` says what a first pass would
+  cost (`estimate`, from `bytes`, the size of the files indexed, which
+  `ingest` reads from git), and what the descriptions have cost so far
+  (`spent`).
 
 ## What it needs
 

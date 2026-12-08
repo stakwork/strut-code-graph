@@ -24,6 +24,19 @@ attributes:
   # the repository's head moves.
   failed: ?string
   problem: ?string
+  # The size of the files indexed, in bytes: what describing them costs.
+  bytes: ?int
+  # A person's settings. Its code is indexed unless `off`, and described as
+  # it changes only with `describe`, which spends on a model.
+  off: ?boolean
+  describe: ?boolean
+  # The commit its descriptions are of, and what they have cost, in dollars.
+  described: ?string
+  spent: ?float
+  # The commit a `describe` run is describing, from the moment it hands out
+  # its prompts until it ends. One left behind is a run that died: the
+  # schedule does not take that commit again.
+  describing: ?string
 key_spec: repo
 index: [repo]
 title_key: repo

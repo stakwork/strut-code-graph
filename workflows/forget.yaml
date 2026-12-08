@@ -1,7 +1,8 @@
-description: Drop the index of a repo that left the box.
+description: Drop a repo's index, when the repo left the box or its index was turned off.
 input:
   # The deleted Repository's values as they were: strut hands them to a
-  # workflow started by `on: deleted`.
+  # workflow started by `on: deleted`, and `check` hands the url of one
+  # whose index was turned off.
   node: { type: json, required: false, description: "The repository's node as it was" }
 steps:
   - id: forget

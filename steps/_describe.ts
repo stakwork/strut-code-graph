@@ -21,7 +21,7 @@
  * holds only what no page may change: what is asked for, and how an answer
  * is read.
  */
-import { AT_ONCE, CLASS, DATA_MODEL, ENDPOINT, FILE, FUNCTION, PAGE, graph, held, indexes, pool, strut, text, type Ctx, type Have } from "./_graph.js";
+import { AT_ONCE, CLASS, DATA_MODEL, ENDPOINT, FILE, FUNCTION, PAGE, graph, held, indexes, pool, record as recordIndex, strut, text, type Ctx, type Have, type Index } from "./_graph.js";
 
 /** The types that get a description, and what the model is told each is. A
  *  request and a test get none: what they are called says what they are. */
@@ -47,6 +47,33 @@ export const MAX_CHARS = 60_000;
 /** The longest description kept, in characters: a file's, then any other's. */
 const FILE_MOST = 1200;
 const MOST = 400;
+
+/**
+ * What describing a repository costs at the workflow's default model, in
+ * dollars for each million bytes of its files, as measured: this package's
+ * own eight files, 86 KB, cost $0.149 on 2026-12-08 (`sonnet`), $1.74 a
+ * megabyte. A person turning descriptions on sees the first pass's cost
+ * from it; later passes describe only what changed.
+ */
+export const COST_PER_MB = 1.8;
+
+/** What the first pass over `bytes` of files costs, in dollars, to the cent. */
+export const estimate = (bytes: number) => Math.round((bytes / 1_000_000) * COST_PER_MB * 100) / 100;
+
+/**
+ * The repository a scheduled `describe` takes next: one whose descriptions
+ * a person turned on, indexed, and not described at the commit its index
+ * is of. One a run, the first by address, so a run's cap holds for one
+ * repository at a time. Not one a run is describing at that commit: a run
+ * that is going, or one that died before it said how it ended, which is
+ * not tried again until a new commit is indexed, so a run that keeps
+ * dying does not keep spending.
+ */
+export const next = (index: Iterable<Index>): string | undefined =>
+  [...index]
+    .filter((i) => i.describe && !i.off && i.commit && i.described !== i.commit && i.describing !== i.commit)
+    .map((i) => i.repo)
+    .sort()[0];
 
 /** What the model is told when the page is not there to read. */
 const FALLBACK = "Describe each item in one plain sentence: what it does and what it is for. Say only what the code shows.";
@@ -175,7 +202,8 @@ export interface Asked {
 }
 
 export interface Prepared {
-  url: string;
+  /** The repository: the one asked for, or the one a scheduled run took. None when none waits. */
+  url?: string;
   commit?: string;
   /** One prompt for each call, and beside it what that call asks about. */
   prompts: string[];
@@ -195,9 +223,11 @@ export interface Prepared {
  * is of. A file that cannot be handed over is recorded as described at this
  * text, with no description, and is asked about again only when it changes.
  */
-export async function prompts(ctx: Ctx, cfg: { url: string; instructions?: string; max_files?: number; max_chars?: number }): Promise<Prepared> {
-  const url = cfg.url;
-  const index = (await indexes(ctx)).get(url);
+export async function prompts(ctx: Ctx, cfg: { url?: string; instructions?: string; max_files?: number; max_chars?: number }): Promise<Prepared> {
+  const all = await indexes(ctx);
+  const url = cfg.url || next(all.values());
+  if (!url) return { prompts: [], asked: [], files: 0, left: 0, why: "no repository waits for descriptions" };
+  const index = all.get(url);
   if (!index?.commit) return { url, prompts: [], asked: [], files: 0, left: 0, why: "its code is not indexed yet" };
 
   const stale = new Map<string, Have[]>();
@@ -239,6 +269,8 @@ export async function prompts(ctx: Ctx, cfg: { url: string; instructions?: strin
   }
   out.left = paths.length - out.files;
   if (skipped.length) out.skipped = skipped;
+  // Before anything is spent: a run that dies from here on is not taken again at this commit.
+  if (out.prompts.length) await recordIndex(ctx, url, index, { describing: index.commit }, []);
   return out;
 }
 
@@ -259,7 +291,31 @@ export interface Written {
  * stays stale. Within a call that answered, a thing it said nothing of is
  * recorded as described with no description.
  */
-export async function descriptions(ctx: Ctx, cfg: { asked: Asked[][]; answers: unknown[] }): Promise<Written> {
+export async function descriptions(ctx: Ctx, cfg: { asked: Asked[][]; answers: unknown[]; url?: string; commit?: string; left?: number }): Promise<Written> {
+  const out = await write(ctx, cfg);
+  if (cfg.url && cfg.commit) await progress(ctx, cfg.url, cfg.commit, { ...out, left: cfg.left ?? 0 });
+  return out;
+}
+
+/**
+ * Say on the repository's `CodeIndex` how a run ended: what it cost, that
+ * no run is describing it now, and, once no file is left, that its
+ * descriptions are of this commit, so a scheduled run passes it by until a
+ * new commit is indexed. What a call failed to describe waits for that
+ * commit too: a run is never taken again at a commit to try what failed,
+ * so a model that keeps failing does not keep spending.
+ */
+async function progress(ctx: Ctx, url: string, commit: string, run: Written & { left: number }): Promise<void> {
+  const index = (await indexes(ctx)).get(url);
+  if (!index) return;
+  const set: Record<string, string | number> = {};
+  if (run.cost > 0) set["spent"] = Math.round(((index.spent ?? 0) + run.cost) * 10000) / 10000;
+  if (run.left === 0 && index.described !== commit) set["described"] = commit;
+  const unset = index.describing ? ["describing"] : [];
+  if (Object.keys(set).length || unset.length) await recordIndex(ctx, url, index, set, unset);
+}
+
+async function write(ctx: Ctx, cfg: { asked: Asked[][]; answers: unknown[] }): Promise<Written> {
   const out: Written = { calls: 0, failed: 0, described: 0, cost: 0 };
   const writes: Array<{ ref: string; hash: string; description?: string }> = [];
   for (const [i, asked] of cfg.asked.entries()) {

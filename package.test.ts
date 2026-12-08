@@ -22,8 +22,8 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { KINDS, LINKS, TYPES, codeId, pending as pendingOf, plan, wanted, type Ctx, type Have, type Parsed, type ParsedNode } from "./steps/_graph.ts";
-import { DESCRIBED, asks, promptFor, windows } from "./steps/_describe.ts";
+import { KINDS, LINKS, TYPES, codeId, pending as pendingOf, plan, statusOf, wanted, type Ctx, type Have, type Index, type Parsed, type ParsedNode } from "./steps/_graph.ts";
+import { DESCRIBED, asks, estimate, next, promptFor, windows } from "./steps/_describe.ts";
 
 const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
 const HERE = resolve(".");
@@ -209,12 +209,25 @@ describe("which repositories wait for a pass", () => {
   };
 
   it("names each repository whose head its index is not at, but not one a pass already failed on there", async () => {
-    assert.deepEqual(await pendingOf(ctxOf(graph)), { ingest: [A, C] });
-    assert.deepEqual(await pendingOf(ctxOf({ ...graph, Repository: [{ url: B, head: "b1" }] })), { ingest: [] });
+    assert.deepEqual(await pendingOf(ctxOf(graph)), { ingest: [A, C], forget: [] });
+    assert.deepEqual(await pendingOf(ctxOf({ ...graph, Repository: [{ url: B, head: "b1" }] })), { ingest: [], forget: [] });
+  });
+
+  it("indexes none a person turned off, and hands each of those that still holds an index to `forget`", async () => {
+    const off = {
+      ...graph,
+      CodeIndex: [
+        { repo: A, commit: "a1", off: true }, // turned off: its index goes
+        { repo: B, commit: "b1" },
+        { repo: C, off: true }, // turned off before its first pass: nothing to take out
+        { repo: "https://example.test/acme/e", failed: "e1", problem: "no access", off: true }, // a failed pass may have left some
+      ],
+    };
+    assert.deepEqual(await pendingOf(ctxOf(off)), { ingest: [], forget: [A, "https://example.test/acme/e"] });
   });
 
   it("names none on a server that keeps no repositories", async () => {
-    assert.deepEqual(await pendingOf(ctxOf({ Repository: "graph/find: unknown type Repository", CodeIndex: [] })), { ingest: [] });
+    assert.deepEqual(await pendingOf(ctxOf({ Repository: "graph/find: unknown type Repository", CodeIndex: [] })), { ingest: [], forget: [] });
   });
 
   it("names none, and says why, when this server has no stakgraph or one from before `graph`", async () => {
@@ -224,6 +237,7 @@ describe("which repositories wait for a pass", () => {
       }),
     );
     assert.deepEqual(none.ingest, []);
+    assert.deepEqual(none.forget, []);
     assert.equal(none.waiting, 2);
     assert.match(none.problem ?? "", /stakgraph is not on this server's PATH/);
     // An older one reads `graph` as a path and prints its own help, with exit code 0.
@@ -239,6 +253,45 @@ describe("which repositories wait for a pass", () => {
       }),
     );
     assert.equal(asked, 0);
+  });
+});
+
+describe("a person's settings for a repository", () => {
+  const at = (repo: string, fields: Partial<Index> = {}): Index => ({ ref_id: `ref-${repo}`, repo, ...fields });
+
+  it("indexes a repository and describes none until a person says otherwise", () => {
+    assert.deepEqual(statusOf("https://example.test/acme/a", undefined), { url: "https://example.test/acme/a", index: true, describe: false });
+    assert.deepEqual(statusOf("https://example.test/acme/a", at("https://example.test/acme/a", { commit: "a1", nodes: 3, describe: true })), {
+      url: "https://example.test/acme/a",
+      index: true,
+      describe: true,
+      commit: "a1",
+      nodes: 3,
+    });
+    // An index turned off is not described, whatever was left on the node.
+    assert.equal(statusOf("x", at("x", { off: true, describe: true })).describe, false);
+  });
+
+  it("takes for a scheduled run the first repository whose descriptions are on and not at its index's commit", () => {
+    assert.equal(next([]), undefined);
+    const all = [
+      at("https://example.test/acme/c", { describe: true, commit: "c1" }),
+      at("https://example.test/acme/b", { describe: true, commit: "b2", described: "b1" }),
+      at("https://example.test/acme/a", { commit: "a1" }), // descriptions off
+      at("https://example.test/acme/d", { describe: true, commit: "d1", described: "d1" }), // described at its commit
+      at("https://example.test/acme/e", { describe: true }), // not indexed yet
+      at("https://example.test/acme/f", { describe: true, commit: "f1", off: true }), // index turned off
+      at("https://example.test/acme/a2", { describe: true, commit: "g2", described: "g1", describing: "g2" }), // a run died at this commit
+    ];
+    assert.equal(next(all), "https://example.test/acme/b");
+    assert.equal(next(all.filter((i) => !i.repo.endsWith("/b"))), "https://example.test/acme/c");
+    assert.equal(next(all.filter((i) => !/\/[bc]$/.test(i.repo))), undefined);
+  });
+
+  it("says what a first pass costs from the size of the files: $1.80 a megabyte, to the cent", () => {
+    assert.equal(estimate(0), 0);
+    assert.equal(estimate(86_000), 0.15);
+    assert.equal(estimate(25_000_000), 45);
   });
 });
 
@@ -502,7 +555,7 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     return r.output as any[];
   };
   /** What `check` would hand to `ingest` now. */
-  const pending = () => once("pending", "stadeum/code-graph/pending", {}) as Promise<{ ingest: string[]; waiting?: number; problem?: string }>;
+  const pending = () => once("pending", "stadeum/code-graph/pending", {}) as Promise<{ ingest: string[]; forget: string[]; waiting?: number; problem?: string }>;
 
   before(async () => {
     delete process.env["STRUT_API_KEY"];
@@ -593,9 +646,9 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
   });
 
   it("has nothing to do while no repository has a head", async () => {
-    assert.deepEqual(await pending(), { ingest: [] });
+    assert.deepEqual(await pending(), { ingest: [], forget: [] });
     await once("repo", "graph/create-node", { node_type: "Repository", node_data: { url: REPO, name: "app" } });
-    assert.deepEqual(await pending(), { ingest: [] });
+    assert.deepEqual(await pending(), { ingest: [], forget: [] });
     assert.deepEqual(await check(), []);
   });
 
@@ -605,7 +658,7 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
   it("indexes a repository at its head: a node for each piece of code, where it is, and no text", async () => {
     first = await commit({ "src/math.ts": MATH_1, "src/calc.ts": CALC, "src/app.ts": APP_1, "src/names.ts": NAMES, "node_modules/dep/index.ts": "export function vendored() {}\n" }, "first");
     await setHead(first);
-    assert.deepEqual(await pending(), { ingest: [REPO] });
+    assert.deepEqual(await pending(), { ingest: [REPO], forget: [] });
     const [result] = await check();
     assert.equal(result.indexed, true, JSON.stringify(result));
     assert.equal(result.commit, first);
@@ -641,7 +694,7 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
   });
 
   it("has nothing to do again until the head moves", async () => {
-    assert.deepEqual(await pending(), { ingest: [] });
+    assert.deepEqual(await pending(), { ingest: [], forget: [] });
     assert.deepEqual(await check(), []);
     const again = await once("again", "stadeum/code-graph/ingest", { url: REPO, again: true });
     assert.equal(again.indexed, true);
@@ -740,17 +793,113 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.equal(prompts.some((p) => /\d+\. (test|request) /.test(p)), false);
   });
 
+  /** A step that is refused, as a workflow of its own runs it: why. */
+  const refused = async (name: string, step: string, config: Record<string, unknown>) => {
+    await strut.workspace.publishWorkflowByContent(`test/${name}`, `steps:\n  - id: s\n    type: ${step}\n    config: ${JSON.stringify(config)}\n`);
+    const r = await strut.run(`test/${name}`, {}, { actor: "root", principal: "root" });
+    const out = r.output?.s ?? r.output;
+    if (r.status === "success" && typeof out !== "string") assert.fail(`not refused: ${JSON.stringify(out)}`);
+    return typeof out === "string" ? out : JSON.stringify(r.error);
+  };
+  const indexesOf = async () => (await once("indexes", "stadeum/code-graph/indexes", {})) as { repositories: Array<Record<string, any>>; problem?: string };
+  /** `describe` as its schedule runs it: no input. */
+  const scheduled = async () => {
+    const r = await strut.run("stadeum/code-graph/describe", {}, { actor: "root", principal: "root" });
+    assert.equal(r.status, "success", JSON.stringify(r.error));
+    return r.output as { files?: number; left?: number; calls: number; failed: number; described: number; cost: number };
+  };
+
+  it("says each repository's index: on, not described as it changes, what it holds, and what describing it costs", async () => {
+    const { repositories, problem } = await indexesOf();
+    assert.equal(problem, undefined, "stakgraph is here");
+    assert.equal(repositories.length, 1);
+    const [r] = repositories;
+    const idx = await index();
+    assert.equal(r!["url"], REPO);
+    assert.equal(r!["index"], true);
+    assert.equal(r!["describe"], false, "off until a person turns it on");
+    assert.equal(r!["commit"], idx?.["commit"]);
+    assert.equal(r!["nodes"], Number(idx?.["node_count"]));
+    assert.equal(r!["described"], idx?.["commit"], "the person's own run described it at this commit");
+    const bytes = [MATH_2, CALC, APP_2, NAMES].reduce((sum, t) => sum + Buffer.byteLength(t), 0);
+    assert.equal(r!["bytes"], bytes, "the indexed files, from git: node_modules is left out");
+    assert.equal(r!["estimate"], Math.round((bytes / 1e6) * 1.8 * 100) / 100);
+  });
+
+  it("describes on its schedule only a repository a person turned descriptions on for, until it is described at its index's commit", async () => {
+    prompts.length = 0;
+    const third = await commit({ "src/extra.ts": "export function extra(): number {\n  return 1;\n}\n" }, "third");
+    await setHead(third);
+    assert.equal((await check())[0]?.indexed, true);
+    // Off: the schedule's run asks nothing.
+    assert.deepEqual(await scheduled(), { files: 0, left: 0, calls: 0, failed: 0, described: 0, cost: 0 });
+    assert.equal(prompts.length, 0);
+
+    const on = await once("on", "stadeum/code-graph/settings", { repository: REPO, describe: true });
+    assert.deepEqual({ index: on.index, describe: on.describe }, { index: true, describe: true });
+    const out = await scheduled();
+    assert.deepEqual({ files: out.files, left: out.left, calls: out.calls, described: out.described }, { files: 1, left: 0, calls: 1, described: 2 }, JSON.stringify(out));
+    assert.deepEqual(askedIn(promptOf("src/extra.ts")), ["0. the file as a whole", "1. function `extra` (lines 1 to 3)"]);
+    assert.equal((await index())?.["described"], third, "described at the commit its index is of");
+    assert.equal((await index())?.["describing"] ?? undefined, undefined, "the run said how it ended");
+    // Described: the next run passes it by.
+    assert.deepEqual(await scheduled(), { files: 0, left: 0, calls: 0, failed: 0, described: 0, cost: 0 });
+    assert.equal(prompts.length, 1);
+  });
+
+  it("does not take again at the same commit a repository whose run died before it ended", async () => {
+    const fourth = await commit({ "src/extra.ts": "export function extra(): number {\n  return 2;\n}\n" }, "fourth");
+    await setHead(fourth);
+    assert.equal((await check())[0]?.indexed, true);
+    // A run that handed out its prompts and died: what it left is all there is.
+    const idx = (await find("CodeIndex", { repo: REPO }))[0]!;
+    await once("died", "graph/edit-node", { ref_id: idx.ref_id, node_data: { describing: fourth } });
+    prompts.length = 0;
+    assert.deepEqual(await scheduled(), { files: 0, left: 0, calls: 0, failed: 0, described: 0, cost: 0 });
+    assert.equal(prompts.length, 0, "nothing asked, nothing spent");
+    // A person's own run still describes it, and says how it ended.
+    const out = await describeRepo();
+    assert.equal(out.files, 1);
+    assert.equal((await index())?.["described"], fourth);
+    assert.equal((await index())?.["describing"] ?? undefined, undefined);
+  });
+
+  it("takes a repository's index out when a person turns it off, keeps the setting, and builds it again when they turn it on", async () => {
+    assert.match(await refused("nowhere", "stadeum/code-graph/settings", { repository: "https://example.test/acme/nowhere", index: false }), /not one of the box's repositories/);
+    const off = await once("off", "stadeum/code-graph/settings", { repository: REPO, index: false });
+    assert.deepEqual({ index: off.index, describe: off.describe }, { index: false, describe: false }, "its descriptions go off with it");
+    assert.match(await refused("describe-off", "stadeum/code-graph/settings", { repository: REPO, describe: true }), /turn its index on/);
+    assert.deepEqual(await pending(), { ingest: [], forget: [REPO] });
+    assert.deepEqual(await check(), [], "nothing to ingest");
+    assert.deepEqual(await everything(), [], "its index is out of the graph");
+    const kept = await index();
+    assert.equal(kept?.["off"], true, "its CodeIndex stays, with the setting");
+    for (const k of ["commit", "node_count", "described", "bytes"]) assert.equal(kept?.[k] ?? undefined, undefined, k);
+    assert.deepEqual(await pending(), { ingest: [], forget: [] });
+    const again = await once("again-off", "stadeum/code-graph/ingest", { url: REPO, again: true });
+    assert.deepEqual({ indexed: again.indexed, why: again.why }, { indexed: false, why: "its index is turned off" });
+    assert.equal((await indexesOf()).repositories[0]?.["index"], false);
+
+    const on = await once("on-again", "stadeum/code-graph/settings", { repository: REPO, index: true });
+    assert.deepEqual({ index: on.index, describe: on.describe }, { index: true, describe: false });
+    assert.deepEqual(await pending(), { ingest: [REPO], forget: [] });
+    const [result] = await check();
+    assert.equal(result.indexed, true, JSON.stringify(result));
+    assert.equal(result.changes.created, result.nodes, "from nothing");
+    assert.equal((await index())?.["off"] ?? undefined, undefined);
+  });
+
   it("records a pass that failed, and waits for the head to move before trying again", async () => {
     const gone = pathToFileURL(join(root, "acme", "missing")).href;
     await once("repo", "graph/create-node", { node_type: "Repository", node_data: { url: gone, name: "missing", head: "0".repeat(40) } });
-    assert.deepEqual(await pending(), { ingest: [gone] });
+    assert.deepEqual(await pending(), { ingest: [gone], forget: [] });
     const [result] = await check();
     assert.equal(result.indexed, false);
     assert.ok(result.problem, JSON.stringify(result));
     const idx = await index(gone);
     assert.equal(idx?.["failed"], "0".repeat(40));
     assert.ok(idx?.["problem"]);
-    assert.deepEqual(await pending(), { ingest: [] }, "not tried again at the same head");
+    assert.deepEqual(await pending(), { ingest: [], forget: [] }, "not tried again at the same head");
   });
 
   it("drops a repository's index when the repository leaves the box", async () => {

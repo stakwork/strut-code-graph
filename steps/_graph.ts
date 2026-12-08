@@ -199,13 +199,48 @@ export interface Index {
   ref_id: string;
   repo: string;
   commit?: string;
+  /** When that pass ended, and what it holds. */
+  at?: string;
+  nodes?: number;
+  links?: number;
   failed?: string;
+  problem?: string;
+  /** Its code is not indexed: a person turned it off. */
+  off?: boolean;
+  /** Its code is described as it changes: a person turned it on. */
+  describe?: boolean;
+  /** The commit its descriptions are of: every node described there. */
+  described?: string;
+  /** The commit a `describe` run is describing, from its prompts until it ends. */
+  describing?: string;
+  /** The size of the files indexed, in bytes. */
+  bytes?: number;
+  /** What its descriptions have cost, in dollars. */
+  spent?: number;
 }
 
+const num = (v: unknown): number | undefined => {
+  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN;
+  return Number.isFinite(n) ? n : undefined;
+};
+
 const toIndex = (n: Found): Index => {
-  const commit = text(n.properties["commit"]);
-  const failed = text(n.properties["failed"]);
-  return { ref_id: n.ref_id, repo: text(n.properties["repo"]) ?? "", ...(commit ? { commit } : {}), ...(failed ? { failed } : {}) };
+  const p = n.properties;
+  const fields: Partial<Index> = {
+    commit: text(p["commit"]),
+    at: text(p["at"]),
+    nodes: num(p["node_count"]),
+    links: num(p["link_count"]),
+    failed: text(p["failed"]),
+    problem: text(p["problem"]),
+    off: p["off"] === true || undefined,
+    describe: p["describe"] === true || undefined,
+    described: text(p["described"]),
+    describing: text(p["describing"]),
+    bytes: num(p["bytes"]),
+    spent: num(p["spent"]),
+  };
+  return { ref_id: n.ref_id, repo: text(p["repo"]) ?? "", ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) };
 };
 
 /** How far each repository's index has come, by the repository's address. */
@@ -213,14 +248,17 @@ export async function indexes(ctx: Ctx): Promise<Map<string, Index>> {
   return new Map((await all(ctx, INDEX)).map(toIndex).map((i) => [i.repo, i]));
 }
 
-/** Write a repository's `CodeIndex`: made on the first pass. */
-async function record(ctx: Ctx, url: string, index: Index | undefined, set: Record<string, string | number>, unset: string[]): Promise<void> {
+/** Write a repository's `CodeIndex`: made the first time anything is said of it. */
+export async function record(ctx: Ctx, url: string, index: Index | undefined, set: Record<string, string | number | boolean>, unset: string[]): Promise<void> {
   if (!index) {
     await graph(ctx, "create-node", { node_type: INDEX, node_data: { repo: url, ...set } });
     return;
   }
   await graph(ctx, "edit-node", { ref_id: index.ref_id, node_data: set, ...(unset.length ? { properties_to_be_deleted: unset } : {}) });
 }
+
+/** What a pass left on a `CodeIndex`, gone with the nodes it counted. */
+const PROGRESS = ["commit", "at", "node_count", "link_count", "failed", "problem", "described", "describing", "bytes"];
 
 /** A node of the index as the graph holds it. */
 export interface Have {
@@ -537,8 +575,9 @@ export async function ingest(ctx: Ctx, cfg: { url: string; exclude?: string[]; m
   const url = cfg.url;
   const repo = (await repositories(ctx)).find((r) => r.url === url);
   if (!repo) throw new Error(`${url} is not one of the box's repositories`);
-  if (!repo.head) return { url, indexed: false, why: "its head is not known yet" };
   const index = (await indexes(ctx)).get(url);
+  if (index?.off) return { url, indexed: false, why: "its index is turned off" };
+  if (!repo.head) return { url, indexed: false, why: "its head is not known yet" };
   if (!cfg.again && index?.commit === repo.head) return { url, commit: repo.head, indexed: false, why: "already indexed at this commit" };
   try {
     const checkout = await strut<{ path: string }>(ctx, "git/checkout", { repo: url, ref: repo.head });
@@ -548,7 +587,14 @@ export async function ingest(ctx: Ctx, cfg: { url: string; exclude?: string[]; m
     const changes = await apply(ctx, have, plan(want, have));
     let links = 0;
     for (const w of want.values()) links += w.out.length;
-    await record(ctx, url, index, { commit: repo.head, at: new Date().toISOString(), node_count: want.size, link_count: links }, index?.failed ? ["failed", "problem"] : []);
+    const bytes = await sizeOf(ctx, checkout.path, [...want.values()].filter((w) => w.type === FILE).map((w) => String(w.data["path"])));
+    await record(
+      ctx,
+      url,
+      index,
+      { commit: repo.head, at: new Date().toISOString(), node_count: want.size, link_count: links, ...(bytes === undefined ? {} : { bytes }) },
+      index?.failed ? ["failed", "problem"] : [],
+    );
     const skipped = [...want.values()].filter((w) => w.data["skipped"]).map((w) => String(w.data["path"]));
     return { url, commit: repo.head, indexed: true, nodes: want.size, links, changes, ...(skipped.length ? { skipped } : {}), seconds: Math.round((Date.now() - started) / 1000) };
   } catch (err) {
@@ -562,27 +608,131 @@ export async function ingest(ctx: Ctx, cfg: { url: string; exclude?: string[]; m
   }
 }
 
-/** Take a repository's index out of the graph: every node, and how far it had come. */
-export async function forget(ctx: Ctx, url: string): Promise<{ url: string; removed: number }> {
-  const have = [...(await held(ctx, url)).values()];
-  for (const h of have) await graph(ctx, "delete-node", { ref_id: h.ref_id, reason: "its repository left the box" });
-  const index = (await indexes(ctx)).get(url);
-  if (index) await graph(ctx, "delete-node", { ref_id: index.ref_id, reason: "its repository left the box" });
-  return { url, removed: have.length };
+/**
+ * The size of a checkout's files, in bytes, from git's own listing: what
+ * describing them would hand to a model. Unknown when git cannot say.
+ */
+async function sizeOf(ctx: Ctx, cwd: string, paths: string[]): Promise<number | undefined> {
+  const shell = ctx.services?.shell;
+  if (!shell || !paths.length) return paths.length ? undefined : 0;
+  try {
+    const out = await shell({ cmd: "git", args: ["ls-tree", "-r", "-l", "HEAD"], cwd, timeoutMs: 60_000, maxOutputChars: 2 ** 28 });
+    if (out.code !== 0 || out.truncated) return undefined;
+    const wanted = new Set(paths);
+    let bytes = 0;
+    // `<mode> blob <object> <size>\t<path>`: a submodule's size is `-`.
+    for (const line of out.stdout.split("\n")) {
+      const tab = line.indexOf("\t");
+      const size = Number(line.slice(0, tab).trim().split(/\s+/)[3]);
+      if (tab > 0 && wanted.has(line.slice(tab + 1)) && Number.isFinite(size)) bytes += size;
+    }
+    return bytes;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * The repositories whose head the index is not at, for `check` to hand to
- * `ingest`: each with a head, not indexed at it, and not already failed at
- * it. With some waiting and no parser on this server, none, and why.
+ * Take a repository's index out of the graph: every node, and how far it
+ * had come. For a repository that left the box its `CodeIndex` goes too;
+ * for one still here whose index was turned off it stays, with what a
+ * person set on it, so the setting holds.
  */
-export async function pending(ctx: Ctx): Promise<{ ingest: string[]; waiting?: number; problem?: string }> {
+export async function forget(ctx: Ctx, url: string): Promise<{ url: string; removed: number }> {
+  const have = [...(await held(ctx, url)).values()];
+  const index = (await indexes(ctx)).get(url);
+  const stays = index?.off && (await repositories(ctx)).some((r) => r.url === url);
+  const reason = stays ? "its index was turned off" : "its repository left the box";
+  for (const h of have) await graph(ctx, "delete-node", { ref_id: h.ref_id, reason });
+  if (index && stays) {
+    const unset = PROGRESS.filter((k) => index[keyOf(k)] !== undefined);
+    if (unset.length) await record(ctx, url, index, {}, unset);
+  } else if (index) await graph(ctx, "delete-node", { ref_id: index.ref_id, reason });
+  return { url, removed: have.length };
+}
+
+/** `Index`'s name for a `CodeIndex` attribute. */
+const keyOf = (attribute: string): keyof Index => (attribute === "node_count" ? "nodes" : attribute === "link_count" ? "links" : (attribute as keyof Index));
+
+/**
+ * What `check` has to do: the repositories whose head the index is not at,
+ * for `ingest` (each with a head, not indexed at it, not already failed at
+ * it, and not turned off), and the ones turned off that still hold an
+ * index, for `forget`. With some waiting and no parser on this server, none
+ * to ingest, and why.
+ */
+export async function pending(ctx: Ctx): Promise<{ ingest: string[]; forget: string[]; waiting?: number; problem?: string }> {
   const repos = await repositories(ctx);
-  if (!repos.length) return { ingest: [] };
+  if (!repos.length) return { ingest: [], forget: [] };
   const index = await indexes(ctx);
-  const todo = repos.filter((r) => r.head && index.get(r.url)?.commit !== r.head && index.get(r.url)?.failed !== r.head).map((r) => r.url);
-  if (!todo.length) return { ingest: [] };
+  const forget = repos.filter((r) => index.get(r.url)?.off && (index.get(r.url)?.commit || index.get(r.url)?.failed)).map((r) => r.url).sort();
+  const todo = repos
+    .filter((r) => !index.get(r.url)?.off && r.head && index.get(r.url)?.commit !== r.head && index.get(r.url)?.failed !== r.head)
+    .map((r) => r.url);
+  if (!todo.length) return { ingest: [], forget };
   const problem = await parserProblem(ctx);
-  if (problem) return { ingest: [], waiting: todo.length, problem };
-  return { ingest: todo.sort() };
+  if (problem) return { ingest: [], forget, waiting: todo.length, problem };
+  return { ingest: todo.sort(), forget };
+}
+
+// ── a person's settings ───────────────────────────────────────────────────
+
+/** One repository's index as a person sees it, and what they set on it. */
+export interface Status {
+  url: string;
+  /** Its code is indexed (the default), and described as it changes (not the default). */
+  index: boolean;
+  describe: boolean;
+  commit?: string;
+  at?: string;
+  nodes?: number;
+  links?: number;
+  failed?: string;
+  problem?: string;
+  /** The commit its descriptions are of. */
+  described?: string;
+  bytes?: number;
+  spent?: number;
+}
+
+export const statusOf = (url: string, i: Index | undefined): Status => {
+  const { ref_id: _ref, repo: _repo, off, describe, describing: _run, ...rest } = i ?? ({ ref_id: "", repo: url } as Index);
+  return { url, index: !off, describe: !off && describe === true, ...rest };
+};
+
+/** Each of the box's repositories' index, or the ones named. */
+export async function statuses(ctx: Ctx, urls?: string[]): Promise<Status[]> {
+  const index = await indexes(ctx);
+  const repos = (await repositories(ctx)).map((r) => r.url).filter((u) => !urls?.length || urls.includes(u));
+  return repos.sort().map((url) => statusOf(url, index.get(url)));
+}
+
+/**
+ * Turn a repository's index, or its descriptions, on or off. An index
+ * turned off is taken out of the graph by the next `check`, and its
+ * descriptions go with it; turned on again, the next `check` indexes the
+ * repository from nothing. Descriptions are written by the scheduled
+ * `describe`, which spends on a model: they are off until a person turns
+ * them on.
+ */
+export async function settings(ctx: Ctx, cfg: { repository: string; index?: boolean; describe?: boolean }): Promise<Status> {
+  const url = cfg.repository;
+  if (!(await repositories(ctx)).some((r) => r.url === url)) throw new Error(`${url} is not one of the box's repositories`);
+  const index = (await indexes(ctx)).get(url);
+  const off = cfg.index === undefined ? index?.off === true : !cfg.index;
+  const describe = off ? false : cfg.describe ?? index?.describe === true;
+  if (off && cfg.describe) throw new Error("its code is not indexed: turn its index on to describe it");
+  const set: Record<string, boolean> = {};
+  const unset: string[] = [];
+  for (const [field, now, was] of [
+    ["off", off, index?.off === true],
+    ["describe", describe, index?.describe === true],
+  ] as const) {
+    if (now === was) continue;
+    if (now) set[field] = true;
+    else unset.push(field);
+  }
+  if (!index && !Object.keys(set).length) return statusOf(url, undefined);
+  if (Object.keys(set).length || unset.length) await record(ctx, url, index, set, unset);
+  return statusOf(url, (await indexes(ctx)).get(url));
 }
