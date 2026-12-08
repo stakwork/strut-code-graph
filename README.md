@@ -154,12 +154,15 @@ in the workflow set the model (`sonnet`) and that number, and
 `maxRunCostUsd` in `strut.yaml` caps a run at $5.
 
 A first pass over a large repository is real money, so descriptions are
-off until a person turns them on for a repository (next section). Measured
-on this repository's own five source files (56 KB), the pass cost $0.15
-with `sonnet` and $0.11 with `haiku`; on its eight (86 KB, 2026-12-08)
-$0.149 with `sonnet`, $1.74 a megabyte, from which `indexes` says what a
-first pass costs ($1.80 a megabyte, `COST_PER_MB`). After the first pass a
-commit costs what it changed.
+off until a person turns them on for a repository (next section).
+`indexes` says what a first pass costs at $0.35 a megabyte of indexed
+files (`COST_PER_MB`), from stakwork/stadeum on peel (2026-12-08, `sonnet`):
+13.0 MB indexed, 265 files and 2,271 things described in three runs, $4.06,
+$0.31 a megabyte. The estimate had been $1.80 a megabyte, from this
+repository's own eight files (86 KB, $0.149), and said $23.40 for stadeum.
+A small repository costs more for each megabyte, since every file's prompt
+carries the page, so its estimate reads low by cents. After the first pass
+a commit costs what it changed.
 
 With no `url`, as its schedule runs it, `describe` takes the first
 repository whose descriptions are on and that is not described at the
