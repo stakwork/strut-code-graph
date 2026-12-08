@@ -2,6 +2,20 @@ description: Every 15 minutes, index each repo whose code changed.
 steps:
   - id: pending
     type: pending
+  # A repository whose index a person turned off: its index goes.
+  - id: forget
+    type: foreach
+    config:
+      items: "{{ pending.forget }}"
+      body:
+        id: repository
+        type: subflow
+        config:
+          workflow: forget
+          # As `on: deleted` hands it a repository: its node, by its url.
+          input:
+            node:
+              url: "{{ $current }}"
   - id: ingest
     type: foreach
     config:

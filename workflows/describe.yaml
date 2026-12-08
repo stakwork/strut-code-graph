@@ -2,7 +2,8 @@ description: Describe a repo's code, so it is found by what it does.
 input:
   url:
     type: string
-    description: The repository's url
+    required: false
+    description: The repository's url. None, as its schedule runs it, takes the next repo whose descriptions are on
 params:
   # The model that writes the descriptions: any name strut's llm step takes.
   model: sonnet
@@ -63,3 +64,5 @@ steps:
       answers: "{{ ask }}"
       files: "{{ prompts.files }}"
       left: "{{ prompts.left }}"
+      url: "{{ prompts.url }}"
+      commit: "{{ prompts.commit }}"
