@@ -155,14 +155,19 @@ in the workflow set the model (`sonnet`) and that number, and
 
 A first pass over a large repository is real money, so descriptions are
 off until a person turns them on for a repository (next section).
-`indexes` says what a first pass costs at $0.35 a megabyte of indexed
-files (`COST_PER_MB`), from stakwork/stadeum on peel (2026-12-08, `sonnet`):
-13.0 MB indexed, 265 files and 2,271 things described in three runs, $4.06,
-$0.31 a megabyte. The estimate had been $1.80 a megabyte, from this
-repository's own eight files (86 KB, $0.149), and said $23.40 for stadeum.
-A small repository costs more for each megabyte, since every file's prompt
-carries the page, so its estimate reads low by cents. After the first pass
-a commit costs what it changed.
+`indexes` says what a first pass costs at $0.02 for each indexed file
+(`COST_PER_FILE`, `files` counted in the graph): `describe` makes a call
+for each file, so the count of files is what tells, not their size.
+Measured on 2026-12-08 with `sonnet`, first passes on peel:
+
+| Repository | Files | Cost | A file | A megabyte |
+| --- | --- | --- | --- | --- |
+| stakwork/strut | 1,841 | $39.57 | $0.021 | $1.71 |
+| stakwork/stadeum | 265 | $4.06 | $0.015 | $0.31 |
+| this repository | 8 | $0.149 | $0.019 | $1.74 |
+
+An estimate by size had said $23.40 for stadeum, then $8 for strut. After
+the first pass a commit costs what it changed.
 
 With no `url`, as its schedule runs it, `describe` takes the first
 repository whose descriptions are on and that is not described at the

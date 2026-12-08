@@ -1,5 +1,5 @@
 package: stadeum/code-graph
-version: 0.5.1
+version: 0.5.2
 description: An index of the code in your repositories, kept up to date with every commit, so agents can find a function, a file or an endpoint and what calls it.
 requires:
   # The parser: stakgraph's CLI (stakwork/stakgraph), with its `graph`

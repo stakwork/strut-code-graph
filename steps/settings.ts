@@ -18,6 +18,6 @@ export default defineStep({
   output: status,
   async run(cfg, ctx) {
     const s = await settings(asCtx(ctx), cfg);
-    return { ...s, ...(s.bytes === undefined ? {} : { estimate: estimate(s.bytes) }) };
+    return { ...s, ...(s.files === undefined ? {} : { estimate: estimate(s.files) }) };
   },
 });

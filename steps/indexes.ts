@@ -18,7 +18,7 @@ export default defineStep({
   }),
   async run(cfg, ctx) {
     const c = asCtx(ctx);
-    const repositories = (await statuses(c, cfg.repositories)).map((s) => ({ ...s, ...(s.bytes === undefined ? {} : { estimate: estimate(s.bytes) }) }));
+    const repositories = (await statuses(c, cfg.repositories)).map((s) => ({ ...s, ...(s.files === undefined ? {} : { estimate: estimate(s.files) }) }));
     const problem = repositories.some((r) => r.index) ? await parserProblem(c) : undefined;
     return { repositories, ...(problem ? { problem } : {}) };
   },
