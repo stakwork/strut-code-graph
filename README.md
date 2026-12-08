@@ -47,10 +47,13 @@ Every one has `code_id` (its identity), `repo` (the repository's address),
 parser's variables, import blocks, directories and libraries are not
 indexed.
 
-All of them are in the graph domain `code`, not the default `entity`. So a
-search that names one of these types reads only code, and a search for
-another type does not read through it. An untyped search still reads
-everything.
+All of them are in the graph domain `code`, not the default `entity`, and
+all declare `untyped_search: false`. So a search that names one of these
+types, or the `code` domain, reads only code; a search that names another
+type does not read through it; and a search that names no type leaves code
+out, so a repository's thousands of names do not crowd out everything else.
+That last setting needs a strut that has it (stakwork/strut#1124): an older
+one refuses the package.
 
 Links: a file `CONTAINS` what is in it and `IMPORTS` what it imports; a
 function or a test `CALLS` functions, requests and endpoints; an endpoint's

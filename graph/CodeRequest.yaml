@@ -2,6 +2,10 @@ type_description: An HTTP request one of the box's repositories makes, named by 
 # The index's own domain. A search that names one of its types reads only
 # code, and a search for anything else does not read through it.
 domain: code
+# Left out of a search that names no type or domain: a repository's code
+# would crowd out everything else a graph holds. Every type of the domain
+# says so, which lets such a search skip the domain's index altogether.
+untyped_search: false
 attributes:
   # Its identity: a hash of the repository's address and of its type, path
   # and name. No line number, so it stays the same when code above it moves.

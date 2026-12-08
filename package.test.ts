@@ -304,10 +304,12 @@ describe("what the model is asked to describe", () => {
     assert.deepEqual(Object.keys(DESCRIBED).sort(), ["CodeClass", "CodeDataModel", "CodeEndpoint", "CodeFile", "CodeFunction", "CodePage"]);
   });
 
-  it("puts every type in the `code` domain, so a search by type reads only code and other searches do not read through it", async () => {
+  it("puts every type in the `code` domain and out of untyped search, so code is found only when it is asked for", async () => {
     for (const type of [...TYPES, "CodeIndex"]) {
       const yaml = await readFile(join(HERE, "graph", `${type}.yaml`), "utf8");
       assert.match(yaml, /^domain: code$/m, type);
+      // Every type of the domain, or an untyped search still reads its index.
+      assert.match(yaml, /^untyped_search: false$/m, type);
     }
   });
 
@@ -481,6 +483,9 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
   };
   /** The names strut's search finds for a word, among one type's nodes. */
   const search = async (q: string, type: string) => ((await once("search", "graph/graph-search", { q, type, limit: 50 })) as Array<{ name: string }>).map((hit) => hit.name).sort();
+  /** The types of what a search finds for a word when it names no type, or names a domain. */
+  const found = async (q: string, domains?: string) =>
+    [...new Set(((await once("search", "graph/graph-search", { q, limit: 50, ...(domains ? { domains } : {}) })) as Array<{ node_type: string }>).map((hit) => hit.node_type))].sort();
   const promptOf = (path: string) => prompts.find((p) => p.includes(`\nFile: ${path}.`)) ?? assert.fail(`no call for ${path}`);
   /** What a call asked for, as its numbered lines. */
   const askedIn = (prompt: string) => (prompt.split("Describe each of these, by its number:")[1] ?? "").trim().split("\n\n")[0]!.split("\n");
@@ -642,6 +647,9 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     // "lines" is the stand-in's word, in no name and no path: nothing is found by it yet.
     assert.deepEqual(await search("lines", "CodeFunction"), []);
     assert.deepEqual(await search("double", "CodeFunction"), ["double"], "found by its name");
+    // A search that names no type leaves code out; one that names the domain finds it.
+    assert.deepEqual((await found("double")).filter((type) => type.startsWith("Code")), []);
+    assert.deepEqual(await found("double", "code"), ["CodeFunction"]);
     const out = await describeRepo();
     assert.deepEqual({ files: out.files, left: out.left, calls: out.calls, failed: out.failed, described: out.described }, { files: 4, left: 0, calls: 4, failed: 0, described: 15 }, JSON.stringify(out));
     assert.equal(prompts.length, 4, "one call for a file");

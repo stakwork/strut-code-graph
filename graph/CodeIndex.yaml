@@ -2,6 +2,10 @@ type_description: How far the index of one repository's code has come, as the co
 # The index's own domain. A search that names one of its types reads only
 # code, and a search for anything else does not read through it.
 domain: code
+# Left out of a search that names no type or domain: a repository's code
+# would crowd out everything else a graph holds. Every type of the domain
+# says so, which lets such a search skip the domain's index altogether.
+untyped_search: false
 attributes:
   # The repository's address: its Repository node's `url`.
   repo: string
