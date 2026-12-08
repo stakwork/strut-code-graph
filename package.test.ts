@@ -303,6 +303,15 @@ describe("what the model is asked to describe", () => {
   it("describes files, functions, classes, data types, endpoints and pages, and no request or test", () => {
     assert.deepEqual(Object.keys(DESCRIBED).sort(), ["CodeClass", "CodeDataModel", "CodeEndpoint", "CodeFile", "CodeFunction", "CodePage"]);
   });
+
+  it("has search read the description of every type that gets one: strut searches a type's `index` fields and no others", async () => {
+    for (const type of TYPES) {
+      const yaml = await readFile(join(HERE, "graph", `${type}.yaml`), "utf8");
+      const index = /^index: \[(.*)\]$/m.exec(yaml)?.[1]?.split(",").map((f) => f.trim()) ?? [];
+      assert.equal(index.includes("description"), type in DESCRIBED, `${type}: index [${index.join(", ")}]`);
+      assert.equal(/^  description: \?string$/m.test(yaml), type in DESCRIBED, `${type} declares a description`);
+    }
+  });
 });
 
 /** git on this machine with none of its own config: for the test's repository. */
@@ -463,6 +472,8 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.equal(r.status, "success", JSON.stringify(r.error));
     return r.output as { files: number; left: number; calls: number; failed: number; described: number; cost: number };
   };
+  /** The names strut's search finds for a word, among one type's nodes. */
+  const search = async (q: string, type: string) => ((await once("search", "graph/graph-search", { q, type, limit: 50 })) as Array<{ name: string }>).map((hit) => hit.name).sort();
   const promptOf = (path: string) => prompts.find((p) => p.includes(`\nFile: ${path}.`)) ?? assert.fail(`no call for ${path}`);
   /** What a call asked for, as its numbered lines. */
   const askedIn = (prompt: string) => (prompt.split("Describe each of these, by its number:")[1] ?? "").trim().split("\n\n")[0]!.split("\n");
@@ -621,6 +632,9 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
   });
 
   it("describes what the index holds, a file in a call, as the Code Descriptions page says to", async () => {
+    // "lines" is the stand-in's word, in no name and no path: nothing is found by it yet.
+    assert.deepEqual(await search("lines", "CodeFunction"), []);
+    assert.deepEqual(await search("double", "CodeFunction"), ["double"], "found by its name");
     const out = await describeRepo();
     assert.deepEqual({ files: out.files, left: out.left, calls: out.calls, failed: out.failed, described: out.described }, { files: 4, left: 0, calls: 4, failed: 0, described: 15 }, JSON.stringify(out));
     assert.equal(prompts.length, 4, "one call for a file");
@@ -645,6 +659,12 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.equal(double.properties["described"], double.properties["hash"], "described at the text it is of");
     assert.equal((await one("CodeFile", "math.ts")).properties["description"], "About the file as a whole");
     assert.equal((await one("CodeClass", "Calculator")).properties["description"], "About class `Calculator` (lines 7 to 19)");
+
+    // And a description is searched: a word that is only in them finds what they are on.
+    assert.deepEqual(await search("lines", "CodeFunction"), ["Calculator.plus", "Calculator.twice", "add", "double", "fooBar", "foo_bar", "run", "unused"]);
+    assert.deepEqual(await search("file", "CodeFile"), ["app.ts", "calc.ts", "math.ts", "names.ts"]);
+    assert.deepEqual(await search("lines", "CodeClass"), ["Calculator", "Shape"]);
+    assert.deepEqual(await search("math", "CodeFunction"), ["add", "double", "unused"], "and still by its path");
 
     // Described once: a second run finds nothing stale and asks nothing.
     assert.deepEqual(await describeRepo(), { files: 0, left: 0, calls: 0, failed: 0, described: 0, cost: 0 });

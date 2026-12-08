@@ -25,7 +25,9 @@ attributes:
   # two differ.
   described: ?string
 key_spec: code_id
-index: [name, path]
+# What search reads, as words and (where the type is embedded) as a vector.
+# `description` has to be here: strut searches these fields and no others.
+index: [name, path, description]
 title_key: name
 # Found by meaning as well as by name: its name, path and description are embedded.
 edges:
