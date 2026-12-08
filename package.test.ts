@@ -22,7 +22,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { KINDS, LINKS, TYPES, codeId, filesIn, globRe, parsedSize, pending as pendingOf, plan, statusOf, wanted, type Ctx, type Have, type Index, type Parsed, type ParsedNode } from "./steps/_graph.ts";
+import { KINDS, LINKS, TYPES, codeId, filesIn, globRe, parsedSize, pending as pendingOf, plan, statusOf, wanted, wordsOf, type Ctx, type Have, type Index, type Parsed, type ParsedNode } from "./steps/_graph.ts";
 import { DESCRIBED, asks, estimate, next, promptFor, windows } from "./steps/_describe.ts";
 
 const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
@@ -89,9 +89,9 @@ describe("what a pass is planned from", () => {
       ["CodeClass Calc", "CodeClass Shape", "CodeEndpoint /users", "CodeFile a.ts", "CodeFunction Calc.add", "CodeFunction run", "CodeTest adds"],
     );
     const add = want.get(k("Function:src/a.ts:Calc.add"))!;
-    assert.deepEqual(add.data, { code_id: k("Function:src/a.ts:Calc.add"), repo: URL_, path: "src/a.ts", name: "Calc.add", start: 5, end: 9, hash: "h1" });
+    assert.deepEqual(add.data, { code_id: k("Function:src/a.ts:Calc.add"), repo: URL_, path: "src/a.ts", name: "Calc.add", words: "calc add", start: 5, end: 9, hash: "h1" });
     // A file has no lines; a class and a test say their kind; an endpoint its verb.
-    assert.deepEqual(want.get(k("File:src/a.ts"))!.data, { code_id: k("File:src/a.ts"), repo: URL_, path: "src/a.ts", name: "a.ts", hash: "h1" });
+    assert.deepEqual(want.get(k("File:src/a.ts"))!.data, { code_id: k("File:src/a.ts"), repo: URL_, path: "src/a.ts", name: "a.ts", words: "a ts", hash: "h1" });
     assert.equal(want.get(k("Class:src/a.ts:Calc"))!.data["kind"], "class");
     assert.equal(want.get(k("Trait:src/a.ts:Shape"))!.data["kind"], "trait");
     assert.equal(want.get(k("UnitTest:src/a.test.ts:adds"))!.data["kind"], "unit");
@@ -418,7 +418,28 @@ describe("what the model is asked to describe", () => {
       const index = /^index: \[(.*)\]$/m.exec(yaml)?.[1]?.split(",").map((f) => f.trim()) ?? [];
       assert.equal(index.includes("description"), type in DESCRIBED, `${type}: index [${index.join(", ")}]`);
       assert.equal(/^  description: \?string$/m.test(yaml), type in DESCRIBED, `${type} declares a description`);
+      assert.deepEqual(index.slice(0, 2), ["name", "words"], `${type}: index [${index.join(", ")}]`);
+      assert.match(yaml, /^  words: \?string$/m, `${type} declares words`);
     }
+  });
+
+  it("writes a name as the words in it, so a search finds it by any of them", () => {
+    assert.equal(wordsOf("subscriptionIdOf"), "subscription id of");
+    assert.equal(wordsOf("HTTPServer"), "http server");
+    assert.equal(wordsOf("parseJSON2"), "parse json2");
+    assert.equal(wordsOf("foo_bar"), "foo bar");
+    assert.equal(wordsOf("Calculator.plus"), "calculator plus");
+    assert.equal(wordsOf("/packages/subscriptions"), "packages subscriptions");
+    assert.equal(wordsOf("follow-ups.ts"), "follow ups ts");
+    assert.equal(wordsOf("Übersicht.öffnen"), "übersicht öffnen");
+    // Nothing to add: one word, or a test's sentence already in words.
+    assert.equal(wordsOf("double"), undefined);
+    assert.equal(wordsOf("Double"), undefined);
+    assert.equal(wordsOf("adds two numbers"), undefined);
+    assert.equal(wordsOf(""), undefined);
+    const want = wanted(URL_, PARSED);
+    assert.equal(want.get(k("Function:src/a.ts:Calc.add"))?.data["words"], "calc add");
+    assert.equal(want.get(k("Function:src/a.ts:run"))?.data["words"], undefined);
   });
 });
 
@@ -740,6 +761,14 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.equal(result.changes.created, result.nodes);
 
     refs = Object.fromEntries(functions.map((n) => [n.properties["name"], n.ref_id]));
+  });
+
+  it("finds a function by the words in its name, not only by the whole name", async () => {
+    assert.equal((await one("CodeFunction", "fooBar")).properties["words"], "foo bar");
+    assert.equal((await one("CodeFunction", "double")).properties["words"] ?? undefined, undefined, "one word: nothing to add");
+    assert.deepEqual(await search("foo bar", "CodeFunction"), ["fooBar", "foo_bar"]);
+    // A method by its class's name.
+    assert.deepEqual(await search("calculator", "CodeFunction"), ["Calculator.plus", "Calculator.twice"]);
   });
 
   it("has nothing to do again until the head moves", async () => {

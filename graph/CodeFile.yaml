@@ -19,6 +19,9 @@ attributes:
   # The file's path in the repository.
   path: string
   name: string
+  # The name as words, for a search by any of them: `subscriptionIdOf` is
+  # "subscription id of". Absent when it reads the same as the name.
+  words: ?string
   # Why it was not parsed, when it was not: too_large, unreadable.
   skipped: ?string
   # Of its text: a later commit tells by it whether this changed.
@@ -35,7 +38,7 @@ attributes:
 key_spec: code_id
 # What search reads, as words and (where the type is embedded) as a vector.
 # `description` has to be here: strut searches these fields and no others.
-index: [name, path, description]
+index: [name, words, path, description]
 title_key: name
 # Found by meaning as well as by name: its name, path and description are embedded.
 edges:

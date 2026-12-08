@@ -364,6 +364,24 @@ export interface Want {
   links?: string;
 }
 
+/**
+ * A name as the words in it, lower case, so a search finds it by any of
+ * them: strut's keyword index reads `subscriptionIdOf` as one word, so
+ * "subscription id" never found it. Split at a change of case
+ * (`subscriptionIdOf`, `HTTPServer`) and at anything not a letter or digit
+ * (`foo_bar`, `Calculator.plus`, `/api/users`). Undefined when that reads
+ * the same as the name: nothing to add.
+ */
+export function wordsOf(name: string): string | undefined {
+  const words = name
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2")
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, "$1 $2")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .toLowerCase();
+  return words && words !== name.toLowerCase() ? words : undefined;
+}
+
 /** What a repository's index should hold, by key, from the parser's graph. */
 export function wanted(url: string, parsed: Parsed): Map<string, Want> {
   const byParsed = new Map<string, Want>();
@@ -371,6 +389,8 @@ export function wanted(url: string, parsed: Parsed): Map<string, Want> {
     const kind = KINDS[n.node_type];
     if (!kind) continue;
     const key = codeId(url, n.key);
+    const name = (n.operand ? `${n.operand}.${n.name}` : n.name) || "(unnamed)";
+    const words = wordsOf(name);
     byParsed.set(n.key, {
       type: kind.type,
       key,
@@ -378,7 +398,8 @@ export function wanted(url: string, parsed: Parsed): Map<string, Want> {
         code_id: key,
         repo: url,
         path: n.file,
-        name: (n.operand ? `${n.operand}.${n.name}` : n.name) || "(unnamed)",
+        name,
+        ...(words ? { words } : {}),
         ...(kind.type === FILE ? {} : { start: n.start, end: n.end }),
         ...(kind.kind ? { kind: kind.kind } : {}),
         ...(n.verb ? { verb: n.verb } : {}),
@@ -403,8 +424,8 @@ export function wanted(url: string, parsed: Parsed): Map<string, Want> {
   return out;
 }
 
-/** The fields a pass keeps as the parser gives them. */
-const FIELDS = ["path", "name", "start", "end", "kind", "verb", "skipped", "hash"];
+/** The fields a pass keeps as the parser gives them (and `words`, from the name). */
+const FIELDS = ["path", "name", "words", "start", "end", "kind", "verb", "skipped", "hash"];
 
 export interface Plan {
   create: Want[];

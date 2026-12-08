@@ -19,6 +19,9 @@ attributes:
   # The file's path in the repository.
   path: string
   name: string
+  # The name as words, for a search by any of them: `subscriptionIdOf` is
+  # "subscription id of". Absent when it reads the same as the name.
+  words: ?string
   # The lines it spans in the file, first and last.
   start: int
   end: int
@@ -30,7 +33,7 @@ attributes:
   # the next pass they are in place.
   links: ?string
 key_spec: code_id
-index: [name, path]
+index: [name, words, path]
 title_key: name
 # Found by name and path, and from its file. It has no description and no vector.
 embed: false

@@ -19,6 +19,9 @@ attributes:
   # The file's path in the repository.
   path: string
   name: string
+  # The name as words, for a search by any of them: `subscriptionIdOf` is
+  # "subscription id of". Absent when it reads the same as the name.
+  words: ?string
   # The lines it spans in the file, first and last.
   start: int
   end: int
@@ -36,9 +39,9 @@ attributes:
 key_spec: code_id
 # What search reads, as words and (where the type is embedded) as a vector.
 # `description` has to be here: strut searches these fields and no others.
-index: [name, path, description]
+index: [name, words, path, description]
 title_key: name
-# Found by its name, path and description as words, and from its file and what calls it.
+# Found by its name (and the words in it), path and description, and from its file and what calls it.
 # No vector: a repository has too many functions for one each.
 embed: false
 edges:
