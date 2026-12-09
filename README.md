@@ -37,8 +37,8 @@ text. Strut writes the graph.
 | --- | --- | --- |
 | `CodeFile` | File | `skipped` says why a file was not parsed |
 | `CodeFunction` | Function | A method is named with its class: `Calculator.add` |
-| `CodeClass` | Class, Trait | `kind`: class or trait |
-| `CodeDataModel` | Datamodel | |
+| `CodeClass` | Class, Trait | `kind`: class or trait. A TypeScript interface is one, a trait |
+| `CodeDataModel` | Datamodel | Not one the parser reads twice: it reads an interface as a Trait and again as a Datamodel at the same file, name and lines, and the index keeps the trait alone, its links included (`repeats`). 227 of strut's interfaces came out twice before |
 | `CodeEndpoint`, `CodeRequest` | Endpoint, Request | Named by path, with `verb` |
 | `CodePage` | Page | |
 | `CodeTest` | UnitTest, IntegrationTest, E2etest | `kind`: unit, integration or e2e |
