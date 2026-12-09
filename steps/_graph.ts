@@ -382,12 +382,31 @@ export function wordsOf(name: string): string | undefined {
   return words && words !== name.toLowerCase() ? words : undefined;
 }
 
+/**
+ * The parser's nodes that repeat another, by key, and the one each is: the
+ * parser reads a TypeScript interface both as a Trait and as a Datamodel,
+ * the same file, name and lines. One thing, so one node: the trait, which
+ * IMPLEMENTS reaches. A data type that is only a data type (a `type` alias)
+ * is kept.
+ */
+export function repeats(nodes: ParsedNode[]): Map<string, string> {
+  const at = (n: ParsedNode) => `${n.file}\0${n.name}\0${n.operand ?? ""}\0${n.start}\0${n.end}`;
+  const classes = new Map(nodes.filter((n) => n.node_type === "Trait" || n.node_type === "Class").map((n) => [at(n), n.key]));
+  const out = new Map<string, string>();
+  for (const n of nodes) {
+    const same = n.node_type === "Datamodel" ? classes.get(at(n)) : undefined;
+    if (same) out.set(n.key, same);
+  }
+  return out;
+}
+
 /** What a repository's index should hold, by key, from the parser's graph. */
 export function wanted(url: string, parsed: Parsed): Map<string, Want> {
   const byParsed = new Map<string, Want>();
+  const same = repeats(parsed.nodes);
   for (const n of parsed.nodes) {
     const kind = KINDS[n.node_type];
-    if (!kind) continue;
+    if (!kind || same.has(n.key)) continue;
     const key = codeId(url, n.key);
     const name = (n.operand ? `${n.operand}.${n.name}` : n.name) || "(unnamed)";
     const words = wordsOf(name);
@@ -409,9 +428,10 @@ export function wanted(url: string, parsed: Parsed): Map<string, Want> {
       out: [],
     });
   }
+  // A link to or from a node that repeats another is the other's.
   for (const e of parsed.edges) {
-    const source = byParsed.get(e.source);
-    const target = byParsed.get(e.target);
+    const source = byParsed.get(same.get(e.source) ?? e.source);
+    const target = byParsed.get(same.get(e.target) ?? e.target);
     if (!source || !target || source === target) continue;
     if (LINKS.some((l) => l.edge === e.edge_type && l.source === source.type && l.targets.includes(target.type))) source.out.push(`${e.edge_type} ${target.key}`);
   }

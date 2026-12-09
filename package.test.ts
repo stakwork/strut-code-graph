@@ -22,7 +22,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { KINDS, LINKS, TYPES, codeId, filesIn, globRe, parsedSize, pending as pendingOf, plan, statusOf, wanted, wordsOf, type Ctx, type Have, type Index, type Parsed, type ParsedNode } from "./steps/_graph.ts";
+import { KINDS, LINKS, TYPES, codeId, filesIn, globRe, parsedSize, pending as pendingOf, plan, repeats, statusOf, wanted, wordsOf, type Ctx, type Have, type Index, type Parsed, type ParsedNode } from "./steps/_graph.ts";
 import { DESCRIBED, asks, estimate, next, promptFor, windows } from "./steps/_describe.ts";
 
 const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
@@ -107,6 +107,37 @@ describe("what a pass is planned from", () => {
     assert.deepEqual(want.get(k("Class:src/a.ts:Calc"))!.out, [`IMPLEMENTS ${k("Trait:src/a.ts:Shape")}`]);
     assert.deepEqual(want.get(k("Endpoint:src/a.ts:/users"))!.out, [`HANDLER ${k("Function:src/a.ts:run")}`]);
     assert.equal(want.get(k("Function:src/a.ts:Calc.add"))!.links, undefined, "no links out, no hash of them");
+  });
+
+  it("keeps an interface once: the parser reads it as a trait and again as a data type", () => {
+    const parsed: Parsed = {
+      nodes: [
+        node("File", "src/s.ts", "s.ts"),
+        node("Trait", "src/s.ts", "Shape", { start: 1, end: 3 }),
+        node("Datamodel", "src/s.ts", "Shape", { start: 1, end: 3 }),
+        node("Class", "src/s.ts", "Square", { start: 5, end: 9 }),
+        node("Datamodel", "src/s.ts", "Point", { start: 11, end: 11 }),
+        node("File", "src/use.ts", "use.ts"),
+      ],
+      edges: [
+        { source: "File:src/s.ts", edge_type: "CONTAINS", target: "Trait:src/s.ts:Shape" },
+        { source: "File:src/s.ts", edge_type: "CONTAINS", target: "Datamodel:src/s.ts:Shape" },
+        { source: "File:src/s.ts", edge_type: "CONTAINS", target: "Datamodel:src/s.ts:Point" },
+        { source: "Class:src/s.ts:Square", edge_type: "IMPLEMENTS", target: "Trait:src/s.ts:Shape" },
+        { source: "File:src/use.ts", edge_type: "IMPORTS", target: "Datamodel:src/s.ts:Shape" },
+      ],
+    };
+    assert.deepEqual([...repeats(parsed.nodes)], [["Datamodel:src/s.ts:Shape", "Trait:src/s.ts:Shape"]]);
+    const want = wanted(URL_, parsed);
+    assert.deepEqual(
+      [...want.values()].filter((w) => w.type !== "CodeFile").map((w) => `${w.type} ${w.data["name"]}`).sort(),
+      ["CodeClass Shape", "CodeClass Square", "CodeDataModel Point"],
+      "a data type that is only a data type stays",
+    );
+    const shape = k("Trait:src/s.ts:Shape");
+    assert.deepEqual(want.get(k("File:src/s.ts"))!.out, [`CONTAINS ${shape}`, `CONTAINS ${k("Datamodel:src/s.ts:Point")}`].sort(), "contained once");
+    assert.deepEqual(want.get(k("File:src/use.ts"))!.out, [`IMPORTS ${shape}`], "an import of the data type is an import of the interface");
+    assert.deepEqual(want.get(k("Class:src/s.ts:Square"))!.out, [`IMPLEMENTS ${shape}`]);
   });
 
   it("hashes a node's links whatever order the parser gave them in", () => {
@@ -509,6 +540,8 @@ export class Calculator {
     return this;
   }
 }
+
+export type Point = { x: number; y: number };
 `;
 
 // Two names strut's own comparison of identities would take for one. Its
@@ -747,7 +780,8 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     for (const key of Object.keys(double.properties)) assert.ok(!["body", "code", "text", "content"].includes(key), `no source text on a node: ${key}`);
     assert.equal((await one("CodeClass", "Calculator")).properties["kind"], "class");
     assert.equal((await one("CodeClass", "Shape")).properties["kind"], "trait");
-    assert.equal((await find("CodeDataModel", { repo: REPO })).length, 1);
+    // The interface is one node, a trait; the parser reads it as a data type too.
+    assert.deepEqual((await find("CodeDataModel", { repo: REPO })).map((n) => n.properties["name"]), ["Point"]);
 
     assert.deepEqual(await out("CodeFile", "math.ts"), ["CONTAINS add", "CONTAINS double", "CONTAINS unused"]);
     assert.deepEqual(await out("CodeFile", "app.ts"), ["CONTAINS run", "IMPORTS double"]);
@@ -798,10 +832,10 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.deepEqual(askedIn(promptOf("src/calc.ts")), [
       "0. the file as a whole",
       "1. interface `Shape` (lines 3 to 5)",
-      "2. data type `Shape` (lines 3 to 5)",
-      "3. class `Calculator` (lines 7 to 19)",
-      "4. function `Calculator.plus` (lines 10 to 13)",
-      "5. function `Calculator.twice` (lines 15 to 18)",
+      "2. class `Calculator` (lines 7 to 19)",
+      "3. function `Calculator.plus` (lines 10 to 13)",
+      "4. function `Calculator.twice` (lines 15 to 18)",
+      "5. data type `Point` (lines 21 to 21)",
     ]);
 
     assert.match(promptOf("src/names.ts"), /\n1\t\/\/ Not a template: \{\{ input\.url \}\} and \{\{ nope\.missing \}\}\n/, "code that looks like a template reaches the model as it is");
