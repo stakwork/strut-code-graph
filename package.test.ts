@@ -744,6 +744,15 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.ok(automations.find((a: any) => a.package === "stadeum/code-graph"), "check's schedule is installed");
   });
 
+  it("puts the Code Questions page under Job, and gives the job agent `indexes` to see what is indexed", async () => {
+    const job = await once("job-page", "graph/graph-get", { node_type: "Concept", name: "Job", children: "PARENT_OF" });
+    const kinds = (job.children ?? []).map((c: any) => c.name);
+    assert.ok(kinds.includes("Code Questions"), `a kind of job: ${kinds.join(", ")}`);
+    const meta = await strut.workspace.getWorkflowMetadata("job");
+    const text: string = await strut.workspace.getWorkflowSource("job", meta.active);
+    assert.match(text, /^\s+- stadeum\/code-graph\/indexes$/m, "on the job agent's tools");
+  });
+
   it("has nothing to do while no repository has a head", async () => {
     assert.deepEqual(await pending(), { ingest: [], forget: [] });
     await once("repo", "graph/create-node", { node_type: "Repository", node_data: { url: REPO, name: "app" } });
