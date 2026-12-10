@@ -1,11 +1,15 @@
 package: stadeum/code-graph
-version: 0.5.3
+version: 0.6.0
 description: An index of the code in your repositories, kept up to date with every commit, so agents can find a function, a file or an endpoint and what calls it.
 requires:
   # The parser: stakgraph's CLI (stakwork/stakgraph), with its `graph`
   # command. Strut reports it as missing when it is not on the server's
   # PATH, and `check` then says so and indexes nothing.
   binaries: [stakgraph]
+# What the job agent may call: which repositories are indexed, and at which
+# commit, before it searches the index (the `Code Questions` page).
+job:
+  tools: [indexes]
 schedules:
   - workflow: check
     trigger: { every: interval, minutes: 15 }

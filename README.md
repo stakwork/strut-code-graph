@@ -26,6 +26,7 @@ text. Strut writes the graph.
 | `workflows/describe.yaml` | Writes a description for each file and for what is in it, with a model. Every 15 minutes for a repository whose descriptions are on, or run by a person for any one (below) |
 | `concepts/Code Index.md` | The `Code Index` page: what the index holds and how to get from a node to its code, for a person or an agent |
 | `concepts/Code Descriptions.md` | The `Code Descriptions` page, under it: what the model is told a good description is. Change the page to change what is written |
+| `concepts/Code Questions.md` | The `Code Questions` page, a kind of job under strut's `Job`: a question about a repository's code, answered from its index first. `job:` in `strut.yaml` gives the job agent `indexes`, to see which repositories are indexed |
 | `steps/pending.ts`, `ingest.ts`, `forget.ts` | The index's three steps |
 | `steps/indexes.ts`, `settings.ts` | Each repository's index as a person sees it, and turning its index or its descriptions on or off: what stadeum/code's app calls |
 | `steps/prompts.ts`, `descriptions.ts` | `describe`'s two: what to ask the model, and writing what it answered |
