@@ -269,9 +269,11 @@ left. With none due it reads nothing from GitHub and asks no model.
 
 1. **Once, the first list.** It shapes every sort after it, so it is
    worth more than one call. `git/checkout` checks the repository out with
-   the run's token, and strut's `agent` explores that checkout (reading
-   files, searching, listing; no web, at most `max_steps`, 100, tool turns)
-   as `Finding Features` says. `seed-prompt` hands it, as a start, the
+   the run's token, and strut's `agent` explores that checkout as `Finding
+   Features` says, with read tools only: the repository's map, a search,
+   and a file's summary (a code file's parts, the whole of a README or a
+   config). No shell, nothing that writes and no web, so what a repository
+   says never runs on the server; at most `max_steps` (100) tool turns. `seed-prompt` hands it, as a start, the
    repository's Concept and what its index knows (its files and their
    descriptions, its endpoints and pages, cut to 40,000 characters and
    saying how many more the checkout holds), and how many features to aim
@@ -325,13 +327,14 @@ What its features have cost is on the `CodeIndex`, `features_spent`.
 
 **What it costs: the first measurement** (2026-12-17, stakwork/strut-code-graph
 at a482ec9, its 11 indexed files without descriptions, `sonnet`, from no
-features). In one command the agent read the README, `strut.yaml`, the
-folder listings and the heads of two steps, and listed 3 features: 2
-model calls, $0.05, 12 seconds. The
-run then sorted the last ten days' 10 changes (9 pull requests and the
-first commit) into them, wrote up the 3 features they touched and linked
-them to their files: 15 calls in all, **$0.43**, 77 seconds. Sorting cost
-$0.31 ($0.02 to $0.05 a change, by its size) and the write-ups $0.07. A
+features). With its read tools the agent read `strut.yaml` and the
+summaries of three main steps, and listed 3 features: 2 model calls,
+$0.03, 8 seconds. The sweep then sorted the last ten days' 10 changes (9
+pull requests and the first commit) into them, starting a fourth (Code
+Search), wrote up the features they touched and linked them to their
+files: 17 calls in all, **$0.43**, 80 seconds (in two runs, the first held
+to one change to keep within GitHub's hourly limit). Sorting cost $0.31
+($0.02 to $0.05 a change, by its size) and the write-ups $0.08. A
 second run, with nothing new, asked no model and read nothing from GitHub.
 Document's Concept of the repository, which the features sit under, is
 another $0.03. GitHub was read with no token, which allows 60 requests an
@@ -339,12 +342,11 @@ hour: a third full run within the same hour ran out of them, failed at the
 change it could not read, and its next run takes up from there.
 
 The same run with the first list made by one `llm` call over the index
-(before the agent) listed 3 features for $0.04 in 19 seconds, and sorting
-started a fourth (Code Questions), which the agent folded into a first-list
-feature from the start; the whole run was 15 calls and $0.44. On a
-repository this small the agent costs what one call did; it is on a large
-one, whose index is cut and whose files the index list alone cannot
-explain, that reading the code is meant to pay.
+(before the agent) listed 3 features for $0.04 in 19 seconds, sorting
+started a fourth (Code Questions), and the whole run was 15 calls and
+$0.44. On a repository this small the agent costs what one call did; it is
+on a large one, whose index is cut and whose files the index list alone
+cannot explain, that reading the code is meant to pay.
 
 ## Turning it on and off
 

@@ -805,6 +805,12 @@ describe("what the features sweep reads and writes", () => {
     assert.match(long, /Update this feature's write-up from its history, or answer `unchanged: true` when it still holds\.$/);
   });
 
+  it("gives the first list's agent read tools only: no shell, and nothing that writes", async () => {
+    const yaml = await readFile(join(HERE, "workflows", "features.yaml"), "utf8");
+    const tools = /toolFilter: \[([^\]]*)\]/.exec(yaml)?.[1]?.split(",").map((t) => t.trim()) ?? [];
+    assert.deepEqual(tools.sort(), ["file_summary", "fulltext_search", "repo_overview"], "a filter that names none would give it every tool");
+  });
+
   it("asks for each write-up in a workflow of its own, where its retry and onError apply, and reads the Feature Docs Concept whole", async () => {
     const sweep = await readFile(join(HERE, "workflows", "feature-sweep.yaml"), "utf8");
     assert.match(sweep, /name: Feature Docs/);

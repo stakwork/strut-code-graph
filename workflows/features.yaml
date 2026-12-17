@@ -60,8 +60,10 @@ steps:
       prompt: "{{ list.prompts[0] }}"
       model: "{{ params.model }}"
       maxSteps: "{{ params.max_steps }}"
-      # Reading the code is all it does.
-      toolFilter: [repo_overview, file_summary, fulltext_search, bash, str_replace_based_edit_tool]
+      # Read tools only: the repository's map, a search, and a file's summary
+      # (a code file's parts, the whole text of a README or a config). No
+      # shell and nothing that writes: what a repository says never runs.
+      toolFilter: [repo_overview, fulltext_search, file_summary]
       mcp: false
       attachments: false
       schema:

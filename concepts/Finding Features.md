@@ -16,10 +16,11 @@ files: the README, entry points, route definitions, the main modules. Be
 thorough but focused: read enough to understand what each feature does,
 but don't try to read every file. What the index gives you tells you where
 to look first; the code itself is what you name features from. Never
-answer from the list of files alone: read the README when there is one,
-and open the entry points and main modules of each feature before you name
-it. Then identify the distinct user-facing capabilities this software
-provides.
+answer from the list of files alone. First read the README when there is
+one, and the manifests (a file's summary gives such a file whole); then
+look at the entry points and main modules of each feature (a code file's
+summary gives its parts) before you name it. Then identify the distinct
+user-facing capabilities this software provides.
 
 A "feature" is a distinct user-facing capability or business function:
 something an END USER directly interacts with or gets value from. Think:
