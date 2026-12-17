@@ -177,7 +177,7 @@ const tidy = (said: unknown, most: number): string => {
 };
 
 /** A file of the checkout as text. None when it is not there, or is not text. */
-async function read(ctx: Ctx, checkout: string, path: string): Promise<string | undefined> {
+export async function read(ctx: Ctx, checkout: string, path: string): Promise<string | undefined> {
   const artifacts = ctx.services?.artifacts;
   if (!artifacts?.read || !ctx.runId) throw new Error("this strut server keeps no files for a run, so a checkout cannot be read");
   const dir = await artifacts.dir(ctx.runId);

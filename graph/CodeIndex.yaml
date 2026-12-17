@@ -1,4 +1,4 @@
-type_description: How far the index of one repository's code has come, as the commit its CodeFile, CodeFunction and other Code nodes are of. One for each repository, by its address. Kept by the stadeum/code-graph package.
+type_description: How far the index of one repository's code has come, as the commit its CodeFile, CodeFunction and other Code nodes are of, and what its Concept was written from. One for each repository, by its address. Kept by the stadeum/code-graph package.
 # The index's own domain. A search that names one of its types reads only
 # code, and a search for anything else does not read through it.
 domain: code
@@ -26,11 +26,20 @@ attributes:
   problem: ?string
   # The size of the files indexed, in bytes: what describing them costs.
   bytes: ?int
-  # A person's settings, each off until they turn it on: its code is indexed
-  # with `indexing`, and described as it changes with `describe`, which
-  # spends on a model.
+  # A person's settings, each off until they turn it on: it has a Concept of
+  # its own with `document`, written from its docs by a model; its code is
+  # indexed with `indexing`, and described as it changes with `describe`,
+  # which spends on a model.
+  document: ?boolean
   indexing: ?boolean
   describe: ?boolean
+  # Its Concept, `owner/repo`, as `document` last wrote it: the commit its
+  # files were read at, a hash of what it was written from
+  # (`<files>.<graph>`), and a hash of its text as written. A Concept whose
+  # text is not that was edited by someone, and is left alone.
+  documented: ?string
+  document_inputs: ?string
+  document_text: ?string
   # The commit its descriptions are of, and what they have cost, in dollars.
   described: ?string
   spent: ?float

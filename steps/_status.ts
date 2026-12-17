@@ -1,8 +1,12 @@
 import { z } from "strut";
 
-/** One repository's code index as `indexes` and `settings` answer it. */
+/** One repository's code index, and its Concept, as `indexes` and `settings` answer them. */
 export const status = z.object({
   url: z.string(),
+  document: z.boolean().describe("It has a Concept of its own, `owner/repo`, written from its docs as they change: off unless a person turned it on"),
+  documented: z.string().optional().describe("The commit its Concept's files were read at"),
+  concept: z.string().optional().describe("Its Concept's name, once written"),
+  edited: z.literal(true).optional().describe("Its Concept was edited by someone, or is someone else's: it is left as it is"),
   index: z.boolean().describe("Its code is indexed: off unless a person turned it on"),
   describe: z.boolean().describe("Its code is described as it changes: off unless a person turned it on"),
   commit: z.string().optional().describe("The commit its index is of"),

@@ -135,7 +135,7 @@ export async function pool<T>(items: T[], n: number, fn: (item: T) => Promise<un
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
 }
 
-const chunks = <T>(xs: T[], size: number): T[][] => {
+export const chunks = <T>(xs: T[], size: number): T[][] => {
   const out: T[][] = [];
   for (let i = 0; i < xs.length; i += size) out.push(xs.slice(i, i + size));
   return out;
@@ -143,7 +143,7 @@ const chunks = <T>(xs: T[], size: number): T[][] => {
 
 export const text = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 
-const hashOf = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+export const hashOf = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
 /**
  * A node's identity: a hash of the repository's address and the parser's
@@ -157,13 +157,13 @@ export const said = (err: unknown) => (err instanceof Error ? err.message : Stri
 
 // ── what the graph holds ──────────────────────────────────────────────────
 
-interface Found {
+export interface Found {
   ref_id: string;
   properties: Record<string, unknown>;
 }
 
 /** Every node of a type that matches, oldest first. */
-async function all(ctx: Ctx, type: string, where?: Record<string, unknown>): Promise<Found[]> {
+export async function all(ctx: Ctx, type: string, where?: Record<string, unknown>): Promise<Found[]> {
   const out: Found[] = [];
   let cursor: string | undefined;
   do {
@@ -205,6 +205,12 @@ export interface Index {
   links?: number;
   failed?: string;
   problem?: string;
+  /** It is documented, a Concept of its own written from its docs: a person turned it on. */
+  document?: boolean;
+  /** The commit its Concept's files were read at, a hash of what it was written from, and a hash of its text as written. */
+  documented?: string;
+  documentInputs?: string;
+  documentText?: string;
   /** Its code is indexed: a person turned it on. */
   indexing?: boolean;
   /** Its code is described as it changes: a person turned it on. */
@@ -233,6 +239,10 @@ const toIndex = (n: Found): Index => {
     links: num(p["link_count"]),
     failed: text(p["failed"]),
     problem: text(p["problem"]),
+    document: p["document"] === true || undefined,
+    documented: text(p["documented"]),
+    documentInputs: text(p["document_inputs"]),
+    documentText: text(p["document_text"]),
     indexing: p["indexing"] === true || undefined,
     describe: p["describe"] === true || undefined,
     described: text(p["described"]),
@@ -796,9 +806,12 @@ export async function pending(ctx: Ctx): Promise<{ ingest: string[]; forget: str
 /** One repository's index as a person sees it, and what they set on it. */
 export interface Status {
   url: string;
-  /** Its code is indexed, and described as it changes: each off until a person turns it on. */
+  /** It is documented, its code indexed, and described as it changes: each off until a person turns it on. */
+  document: boolean;
   index: boolean;
   describe: boolean;
+  /** The commit its Concept's files were read at. */
+  documented?: string;
   commit?: string;
   at?: string;
   nodes?: number;
@@ -814,8 +827,8 @@ export interface Status {
 }
 
 export const statusOf = (url: string, i: Index | undefined): Status => {
-  const { ref_id: _ref, repo: _repo, indexing, describe, describing: _run, ...rest } = i ?? ({ ref_id: "", repo: url } as Index);
-  return { url, index: indexing === true, describe: indexing === true && describe === true, ...rest };
+  const { ref_id: _ref, repo: _repo, document, documentInputs: _inputs, documentText: _text, indexing, describe, describing: _run, ...rest } = i ?? ({ ref_id: "", repo: url } as Index);
+  return { url, document: document === true, index: indexing === true, describe: indexing === true && describe === true, ...rest };
 };
 
 /** Each of the box's repositories' index, or the ones named. */
@@ -833,22 +846,26 @@ export async function withFiles(ctx: Ctx, s: Status): Promise<Status> {
 }
 
 /**
- * Turn a repository's index, or its descriptions, on or off. Each is off
- * until a person turns it on. An index turned on is built by the next
- * `check`; turned off, the next `check` takes it out of the graph, and its
- * descriptions go with it. Descriptions are written by the scheduled
- * `describe`, which spends on a model.
+ * Turn a repository's Concept, its index, or its descriptions on or off.
+ * Each is off until a person turns it on. Its Concept is written by the
+ * scheduled `document`, which spends on a model, and kept as its docs
+ * change; turned off, it is no longer written and stays as it is. An index
+ * turned on is built by the next `check`; turned off, the next `check`
+ * takes it out of the graph, and its descriptions go with it. Descriptions
+ * are written by the scheduled `describe`, which spends on a model.
  */
-export async function settings(ctx: Ctx, cfg: { repository: string; index?: boolean; describe?: boolean }): Promise<Status> {
+export async function settings(ctx: Ctx, cfg: { repository: string; document?: boolean; index?: boolean; describe?: boolean }): Promise<Status> {
   const url = cfg.repository;
   if (!(await repositories(ctx)).some((r) => r.url === url)) throw new Error(`${url} is not one of the box's repositories`);
   const index = (await indexes(ctx)).get(url);
+  const document = cfg.document ?? index?.document === true;
   const indexing = cfg.index ?? index?.indexing === true;
   const describe = indexing ? cfg.describe ?? index?.describe === true : false;
   if (!indexing && cfg.describe) throw new Error("its code is not indexed: turn its index on to describe it");
   const set: Record<string, boolean> = {};
   const unset: string[] = [];
   for (const [field, now, was] of [
+    ["document", document, index?.document === true],
     ["indexing", indexing, index?.indexing === true],
     ["describe", describe, index?.describe === true],
   ] as const) {

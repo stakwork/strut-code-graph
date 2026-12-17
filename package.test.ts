@@ -24,6 +24,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { KINDS, LINKS, TYPES, codeId, filesIn, globRe, parsedSize, pending as pendingOf, plan, repeats, statusOf, wanted, wordsOf, type Ctx, type Have, type Index, type Parsed, type ParsedNode } from "./steps/_graph.ts";
 import { DESCRIBED, asks, estimate, next, promptFor, windows } from "./steps/_describe.ts";
+import { conceptName } from "./steps/_document.ts";
 
 const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
 const HERE = resolve(".");
@@ -333,10 +334,11 @@ describe("how much a pass would parse", () => {
 describe("a person's settings for a repository", () => {
   const at = (repo: string, fields: Partial<Index> = {}): Index => ({ ref_id: `ref-${repo}`, repo, ...fields });
 
-  it("indexes and describes no repository until a person says otherwise", () => {
-    assert.deepEqual(statusOf("https://example.test/acme/a", undefined), { url: "https://example.test/acme/a", index: false, describe: false });
+  it("documents, indexes and describes no repository until a person says otherwise", () => {
+    assert.deepEqual(statusOf("https://example.test/acme/a", undefined), { url: "https://example.test/acme/a", document: false, index: false, describe: false });
     assert.deepEqual(statusOf("https://example.test/acme/a", at("https://example.test/acme/a", { commit: "a1", nodes: 3, indexing: true, describe: true })), {
       url: "https://example.test/acme/a",
+      document: false,
       index: true,
       describe: true,
       commit: "a1",
@@ -344,6 +346,16 @@ describe("a person's settings for a repository", () => {
     });
     // An index not turned on is not described, whatever was left on the node.
     assert.equal(statusOf("x", at("x", { describe: true })).describe, false);
+    // Documented with no index: its Concept is written from its docs, not its code.
+    assert.deepEqual(statusOf("x", at("x", { document: true, documented: "d1", documentInputs: "i.g", documentText: "t" })), { url: "x", document: true, index: false, describe: false, documented: "d1" });
+  });
+
+  it("names a repository's Concept `owner/repo`, the last two parts of its address", () => {
+    assert.equal(conceptName("https://github.com/stakwork/strut"), "stakwork/strut");
+    assert.equal(conceptName("https://github.com/stakwork/strut.git"), "stakwork/strut");
+    assert.equal(conceptName("https://gitlab.example/acme/tools/app/"), "tools/app");
+    assert.equal(conceptName("git@github.com:acme/app.git"), "acme/app");
+    assert.equal(conceptName("file:///tmp/test/acme/app"), "acme/app");
   });
 
   it("takes for a scheduled run the first repository whose descriptions are on and not at its index's commit", () => {
@@ -577,8 +589,9 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
   let REPO: string;
   let strut: any;
   let store: any;
-  /** Every prompt the stand-in model was handed, as text. */
+  /** Every prompt the stand-in model was handed, as text: for descriptions, and for repositories' Concepts. */
   const prompts: string[] = [];
+  const conceptPrompts: string[] = [];
 
   const commit = async (files: Record<string, string>, message: string): Promise<string> => {
     for (const [path, text] of Object.entries(files)) {
@@ -677,6 +690,14 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
       turns: [
         (prompt: Array<{ role: string; content: unknown }>) => {
           const text = prompt.map((m) => (typeof m.content === "string" ? m.content : (m.content as Array<{ text?: string }>).map((part) => part.text ?? "").join(""))).join("\n");
+          // A repository's Concept: what it was written from, and which call wrote it.
+          if (text.includes("Write the repository's Concept")) {
+            conceptPrompts.push(text);
+            const name = /^Repository: (\S+)/m.exec(text)?.[1];
+            const files = [...text.matchAll(/^<file path="([^"]+)">$/gm)].map((m) => m[1]).join(", ");
+            const workspaces = /^Workspaces that include it: (.+)$/m.exec(text)?.[1];
+            return [{ type: "text", text: JSON.stringify({ description: `About ${name}`, docs: `Written from ${files}.\n\nWorkspaces: ${workspaces}.\n\nCall ${conceptPrompts.length}.` }) }];
+          }
           prompts.push(text);
           const asked = [...(text.split("Describe each of these, by its number:")[1] ?? "").matchAll(/^(\d+)\. (.+)$/gm)];
           return [{ type: "text", text: JSON.stringify({ descriptions: asked.map((m) => ({ n: Number(m[1]), description: `About ${m[2]}` })) }) }];
@@ -1040,12 +1061,145 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     assert.deepEqual(await pending(), { ingest: [], forget: [] }, "not tried again at the same head");
   });
 
-  it("drops a repository's index when the repository leaves the box", async () => {
+  /** `document` as its schedule runs it: no input. */
+  const documentRun = async () => {
+    const r = await strut.run("stadeum/code-graph/document", {}, { actor: "root", principal: "root" });
+    assert.equal(r.status, "success", JSON.stringify(r.error));
+    return r.output as { written: string[]; unchanged: string[]; edited: string[]; skipped: Array<{ url: string; why: string }>; failed: Array<{ url: string; why: string }>; cost: number };
+  };
+  /** The repository's Concept, as the graph holds it. */
+  const NAME = "acme/app";
+  const conceptOf = async () => (await find("Concept", { name: NAME }))[0];
+  /** The Concepts it is under, by name. */
+  const parentsOf = async () => {
+    const page = (await conceptOf()) ?? assert.fail("no Concept");
+    const near = (await once("parents", "graph/graph-neighbors", { ref_id: page.ref_id, edge_type: ["PARENT_OF"] })) as Array<{ name: string; direction: string }>;
+    return near.filter((n) => n.direction === "reverse").map((n) => n.name).sort();
+  };
+  /** One of stadeum/code's workspaces, and its Concept as stadeum/pods writes it at a bake. */
+  const workspace = async (name: string): Promise<string> => {
+    const made = await once("workspace", "graph/create-node", { node_type: "Workspace", node_data: { name } });
+    await once("workspace-concept", "graph/create-node", { node_type: "Concept", node_data: { name: `${name} workspace`, description: `The workspace ${name}` } });
+    return made.ref_id;
+  };
+  /** Put the repository in a workspace, or take it out. */
+  const include = async (space: string, yes = true) => {
+    const [repo] = await find("Repository", { url: REPO });
+    if (yes) await once("include", "graph/create-triplet", { source_ref_id: space, target_ref_id: repo!.ref_id, edge_type: "INCLUDES", create_schema_if_missing: true });
+    else await once("exclude", "graph/delete-edge", { source_ref_id: space, target_ref_id: repo!.ref_id, edge_type: "INCLUDES" });
+  };
+  let app = "";
+  let tools = "";
+
+  it("documents a repository a person turned Document on for: a Concept, `owner/repo`, written from its README, AGENTS.md and manifests, under Codebase and its workspaces' Concepts", async () => {
+    // stadeum/code's workspaces and root, as far as this package reads them.
+    await once("workspace-schema", "graph/create-schema", { type: "Workspace", attributes: { name: "string" }, key_spec: "name", title_key: "name" });
+    await once("root", "graph/create-node", { node_type: "Concept", node_data: { name: "Codebase", description: "The code this box works on." } });
+    app = await workspace("app");
+    tools = await workspace("tools");
+    await include(app);
+    const head = await commit({ "README.md": "# app\n\nAdds numbers.\n", "AGENTS.md": "Run `npm test`.\n", "package.json": '{ "name": "app" }\n' }, "docs");
+    await setHead(head);
+    conceptPrompts.length = 0;
+    // Off: nothing asked, nothing written.
+    assert.deepEqual((await documentRun()).written, []);
+    assert.equal(conceptPrompts.length, 0);
+    assert.equal(await conceptOf(), undefined);
+
+    const on = await once("document-on", "stadeum/code-graph/settings", { repository: REPO, document: true });
+    assert.deepEqual({ document: on.document, index: on.index }, { document: true, index: true }, "beside its index, which stays as it was");
+    const out = await documentRun();
+    assert.deepEqual(out.written, [NAME], JSON.stringify(out));
+    assert.equal(conceptPrompts.length, 1);
+    const prompt = conceptPrompts[0]!;
+    assert.match(prompt, /^You are writing the Concept of one repository/m, "the Repository Concepts Concept's words first");
+    assert.match(prompt, /^Repository: acme\/app \(file:/m);
+    assert.match(prompt, /^Workspaces that include it: app$/m);
+    assert.match(prompt, /^How it ships: not said$/m);
+    assert.match(prompt, /<listing>[\s\S]*^src\/$[\s\S]*<\/listing>/m, "its top level, a folder with a /");
+    assert.match(prompt, /<file path="README\.md">\n# app\n\nAdds numbers\.\n<\/file>/);
+    assert.deepEqual([...prompt.matchAll(/^<file path="([^"]+)">$/gm)].map((m) => m[1]), ["README.md", "AGENTS.md", "package.json"], "what it says of itself first, then its manifests");
+    const page = await conceptOf();
+    assert.equal(page?.properties["description"], "About acme/app");
+    assert.equal(page?.properties["docs"], "Written from README.md, AGENTS.md, package.json.\n\nWorkspaces: app.\n\nCall 1.");
+    assert.deepEqual(await parentsOf(), ["Codebase", "app workspace"]);
+    assert.equal((await index())?.["documented"], head);
+    const r = (await indexesOf()).repositories.find((x) => x["url"] === REPO);
+    assert.deepEqual({ document: r?.["document"], documented: r?.["documented"], concept: r?.["concept"], edited: r?.["edited"] }, { document: true, documented: head, concept: NAME, edited: undefined });
+  });
+
+  it("writes it again, in place, only when its sources or its workspaces change, and keeps it where it belongs", async () => {
+    const before = (await conceptOf())!;
+    const asked = conceptPrompts.length;
+    assert.deepEqual(await documentRun(), { written: [], unchanged: [REPO], edited: [], skipped: [], failed: [], cost: 0 });
+    // A commit that changes none of its sources: read at the new head, and nothing asked.
+    const code = await commit({ "src/extra.ts": "export function extra(): number {\n  return 3;\n}\n" }, "code");
+    await setHead(code);
+    assert.deepEqual((await documentRun()).unchanged, [REPO]);
+    assert.equal(conceptPrompts.length, asked);
+    assert.equal((await index())?.["documented"], code);
+    // Its README: written again, the same Concept, so its history stays.
+    const readme = await commit({ "README.md": "# app\n\nAdds and doubles numbers.\n" }, "readme");
+    await setHead(readme);
+    assert.deepEqual((await documentRun()).written, [NAME]);
+    assert.equal(conceptPrompts.length, asked + 1);
+    assert.match(conceptPrompts.at(-1)!, /Adds and doubles numbers\./);
+    const after = (await conceptOf())!;
+    assert.equal(after.ref_id, before.ref_id);
+    assert.match(String(after.properties["docs"]), /Call 2\.$/);
+    // Another workspace includes it: written again, and under that workspace's Concept too.
+    await include(tools);
+    assert.deepEqual((await documentRun()).written, [NAME]);
+    assert.match(conceptPrompts.at(-1)!, /^Workspaces that include it: app, tools$/m);
+    assert.deepEqual(await parentsOf(), ["Codebase", "app workspace", "tools workspace"]);
+    // Taken out of one: written again, and out from under its Concept.
+    await include(app, false);
+    assert.deepEqual((await documentRun()).written, [NAME]);
+    assert.deepEqual(await parentsOf(), ["Codebase", "tools workspace"]);
+    // A link it lost is put back, with no call.
+    const root = (await find("Concept", { name: "Codebase" }))[0]!;
+    await once("unlink", "graph/delete-edge", { source_ref_id: root.ref_id, target_ref_id: after.ref_id, edge_type: "PARENT_OF" });
+    assert.deepEqual((await documentRun()).unchanged, [REPO]);
+    assert.deepEqual(await parentsOf(), ["Codebase", "tools workspace"]);
+    assert.equal(conceptPrompts.length, asked + 3);
+  });
+
+  it("leaves a Concept someone edited alone, and says so", async () => {
+    const page = (await conceptOf())!;
+    await once("hand-edit", "graph/edit-node", { ref_id: page.ref_id, edits: [{ old: "Written from", new: "Hand-written from" }] });
+    const asked = conceptPrompts.length;
+    const agents = await commit({ "AGENTS.md": "Run `npm test`, then `npm run lint`.\n" }, "agents");
+    await setHead(agents);
+    const out = await documentRun();
+    assert.deepEqual({ written: out.written, edited: out.edited }, { written: [], edited: [REPO] });
+    assert.equal(conceptPrompts.length, asked, "nothing asked");
+    assert.match(String((await conceptOf())!.properties["docs"]), /^Hand-written from/);
+    const r = (await indexesOf()).repositories.find((x) => x["url"] === REPO);
+    assert.deepEqual({ concept: r?.["concept"], edited: r?.["edited"] }, { concept: undefined, edited: true });
+    // Put back as it was written: the package's again, and written from its new sources.
+    await once("hand-undo", "graph/edit-node", { ref_id: page.ref_id, edits: [{ old: "Hand-written from", new: "Written from" }] });
+    assert.deepEqual((await documentRun()).written, [NAME]);
+    assert.equal(conceptPrompts.length, asked + 1);
+  });
+
+  it("no longer writes a repository's Concept once a person turns Document off, and leaves it as it is", async () => {
+    const off = await once("document-off", "stadeum/code-graph/settings", { repository: REPO, document: false });
+    assert.deepEqual({ document: off.document, index: off.index }, { document: false, index: true });
+    const asked = conceptPrompts.length;
+    const head = await commit({ "README.md": "# app\n\nAdds, doubles and halves numbers.\n" }, "readme again");
+    await setHead(head);
+    assert.deepEqual(await documentRun(), { written: [], unchanged: [], edited: [], skipped: [], failed: [], cost: 0 });
+    assert.equal(conceptPrompts.length, asked);
+    assert.ok(await conceptOf(), "it stays");
+  });
+
+  it("drops a repository's index, and its Concept, when the repository leaves the box", async () => {
     const [repo] = await find("Repository", { url: REPO });
     await once("leave", "graph/delete-node", { ref_id: repo!.ref_id, reason: "left its last workspace" });
     for (let i = 0; i < 400; i++) {
       if (!(await everything([...TYPES, "CodeIndex"])).length) {
         assert.deepEqual(await withDeleted("double", "CodeFunction"), [], "nothing is left hidden either");
+        assert.equal(await conceptOf(), undefined, "its Concept goes with it");
         return;
       }
       await new Promise((r) => setTimeout(r, 50));
