@@ -57,3 +57,10 @@ it from git instead. `failed` is a commit it could not be indexed at, and
 `problem` why. One with `describe` has its code described as it
 changes; without it, the code may have no descriptions, so find it by
 name and by its links.
+
+A repository with `document` on its `CodeIndex` has a Concept of its
+own, named `owner/repo` (`stakwork/strut`), under `Codebase` and under
+its workspaces' Concepts: what it is for, how to build and run it, its
+layout, how it ships and where its docs are, written from its README,
+AGENTS.md and manifests and kept up as they change. Open it first to
+learn what a repository is.

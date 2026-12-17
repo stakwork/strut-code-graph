@@ -1,0 +1,84 @@
+description: Write a Concept for each repo whose document is on, from its README, AGENTS.md and manifests.
+input:
+  url:
+    type: string
+    required: false
+    description: The repository's url. None, as its schedule runs it, takes every repo whose document is on
+params:
+  # The model that writes the Concepts: any name strut's llm step takes.
+  model: sonnet
+  # The files at a repository's top level its Concept is written from,
+  # whatever their case: what it says of itself, and its manifests.
+  files:
+    - README.md
+    - README
+    - README.rst
+    - README.txt
+    - AGENTS.md
+    - CLAUDE.md
+    - package.json
+    - strut.yaml
+    - Cargo.toml
+    - go.mod
+    - pyproject.toml
+    - requirements.txt
+    - Gemfile
+    - pom.xml
+    - build.gradle
+    - build.gradle.kts
+    - Package.swift
+    - composer.json
+    - mix.exs
+    - Makefile
+    - Dockerfile
+    - docker-compose.yml
+    - compose.yml
+steps:
+  # What a repository's Concept says: a Concept, so it is changed with no release.
+  - id: page
+    type: context/concept
+    config:
+      name: Repository Concepts
+      tool: ""
+  - id: sources
+    type: sources
+    config:
+      url: "{{ input.url }}"
+      instructions: "{{ page.text }}"
+      files: "{{ params.files }}"
+  # One call for each Concept to write. A call that fails twice is logged
+  # and left out: its Concept is written at the next run.
+  - id: ask
+    type: foreach
+    config:
+      items: "{{ sources.prompts }}"
+      concurrency: 4
+      body:
+        id: call
+        type: llm
+        config:
+          prompt: "{{ $current }}"
+          model: "{{ params.model }}"
+          schema:
+            type: object
+            properties:
+              description: { type: string }
+              docs: { type: string }
+            required: [description, docs]
+            additionalProperties: false
+        options:
+          retry: { max: 1, delayMs: 2000 }
+          onError:
+            id: failed
+            type: log
+            config:
+              level: warn
+              message: "A Concept's call failed: {{ $error.message }}"
+  - id: documents
+    type: documents
+    config:
+      asked: "{{ sources.asked }}"
+      answers: "{{ ask }}"
+      unchanged: "{{ sources.unchanged }}"
+      edited: "{{ sources.edited }}"
+      skipped: "{{ sources.skipped }}"

@@ -3,7 +3,9 @@
 An index of the code in the box's repositories a person turns it on for,
 kept in strut's graph and brought up to date with every commit: files,
 functions, classes, data types, endpoints, requests, pages and tests, and
-what contains, imports and calls what.
+what contains, imports and calls what. And, for each repository a person
+turns it on for, a Concept of its own, `owner/repo`, written from its
+README, AGENTS.md and manifests and kept up as they change.
 
 It is an index over git, not a copy of it. A node says where a piece of code
 is (its repository, path and lines) and carries a hash of its text. The text
@@ -19,18 +21,21 @@ text. Strut writes the graph.
 | Part | What |
 | --- | --- |
 | `graph/CodeFile.yaml` … `CodeTest.yaml` | Eight graph types for a repository's code, and the links between them |
-| `graph/CodeIndex.yaml` | How far one repository's index has come: the commit it is of, or the commit a pass failed on and why; and a person's two settings for it (below) |
+| `graph/CodeIndex.yaml` | How far one repository's index has come: the commit it is of, or the commit a pass failed on and why; what its Concept was written from; and a person's three settings for it (below) |
 | `workflows/check.yaml` | Every 15 minutes (`schedules:` in `strut.yaml`): `pending`, then `forget` on each repository whose index was turned off and `ingest` on each one it names |
 | `workflows/ingest.yaml` | One repository, brought up to its head. Its `params` say which paths are left out, the largest file parsed, and the most parsed in one repository |
-| `workflows/forget.yaml` | Started when a `Repository` is deleted (`on:` in `strut.yaml`): its index goes with it |
+| `workflows/forget.yaml` | Started when a `Repository` is deleted (`on:` in `strut.yaml`): its index goes with it, and its Concept unless someone edited it |
 | `workflows/describe.yaml` | Writes a description for each file and for what is in it, with a model. Every 15 minutes for a repository whose descriptions are on, or run by a person for any one (below) |
+| `workflows/document.yaml` | Writes a repository's Concept, `owner/repo`, with a model. Every 15 minutes for each repository whose `document` is on and whose sources changed, or run by a person for any one (below) |
 | `concepts/Code Index.md` | The `Code Index` page: what the index holds and how to get from a node to its code, for a person or an agent |
 | `concepts/Code Descriptions.md` | The `Code Descriptions` page, under it: what the model is told a good description is. Change the page to change what is written |
+| `concepts/Repository Concepts.md` | The `Repository Concepts` Concept, under it too: what the model is told a repository's Concept says. Change it to change what is written |
 | `concepts/Code Questions.md` | The `Code Questions` page, a kind of job under strut's `Job`: a question about a repository's code, answered from its index first. `job:` in `strut.yaml` gives the job agent `indexes`, to see which repositories are indexed |
 | `steps/pending.ts`, `ingest.ts`, `forget.ts` | The index's three steps |
-| `steps/indexes.ts`, `settings.ts` | Each repository's index as a person sees it, and turning its index or its descriptions on or off: what stadeum/code's app calls |
+| `steps/indexes.ts`, `settings.ts` | Each repository's index and Concept as a person sees them, and turning its Concept, its index or its descriptions on or off: what stadeum/code's app calls |
 | `steps/prompts.ts`, `descriptions.ts` | `describe`'s two: what to ask the model, and writing what it answered |
-| `steps/_graph.ts`, `_describe.ts` | What they share: the types and links kept and a pass; a file cut into prompts and an answer read |
+| `steps/sources.ts`, `documents.ts` | `document`'s two: what each Concept is written from and what to ask, and writing what the model answered as Concepts |
+| `steps/_graph.ts`, `_describe.ts`, `_document.ts` | What they share: the types and links kept and a pass; a file cut into prompts and an answer read; a repository's sources and its Concept |
 
 ## The types
 
@@ -180,11 +185,64 @@ is tried again at the next one; what failed beside answers waits for the
 next commit. With nothing turned on, a run reads one page and the
 `CodeIndex` nodes and asks the model nothing.
 
+## A repository's Concept
+
+`document` writes a Concept for each repository whose `document` is on,
+named `owner/repo` (the last two parts of its address): one line on what
+the repository is, and docs on what it is for, how to build and run it,
+its layout, how it ships, which workspaces include it and where its docs
+are. The `Repository Concepts` Concept says what to write.
+
+1. `sources` reads what the Concept is written from: the repository's top
+   level and the files of `params.files` there (its README, AGENTS.md,
+   CLAUDE.md and the common manifests, whatever their case, each cut at
+   40,000 characters) at its head, through strut's `git/checkout`; and
+   from the graph, the workspaces that include it and how it ships (on its
+   `Repository` and `Workspace` nodes, stadeum/code's).
+2. Strut's `llm` step makes one call for each Concept to write, four at a
+   time, `sonnet` by default (`params.model`). `maxRunCostUsd` caps a run
+   at $5.
+3. `documents` writes each answer: a new Concept the first time, the same
+   one changed in place after that (strut's `graph/edit-node`, `edits` for
+   its docs), so its history keeps each version. Then it is put under
+   `Codebase` and under the Concept of each workspace that includes the
+   repository (`<workspace> workspace`, which stadeum/pods writes at a
+   bake), and out from under the Concept of a workspace that no longer
+   does, when the box has them. A link from any other Concept is left as
+   it is.
+
+When it is written again is decided by a hash of what it is written from,
+never a timer: `document_inputs` on the repository's `CodeIndex` is a hash
+of its files and one of what the graph says of it. A head that moved is
+read again, and the Concept is written only when the hash changed; a head
+that did not move is not read at all, and a change to its workspaces or
+how it ships is seen from the graph alone. A run with nothing changed asks
+the model nothing, and only puts each Concept where it belongs (under a
+workspace's Concept made since, say).
+
+A Concept someone edited is never written over: `document_text` on the
+`CodeIndex` is a hash of its text as `document` last wrote it, and a
+Concept whose text is not that, or one of that name it never wrote, is
+left alone and said to be `edited` (`indexes`). Put back as it was
+written, it is the package's again.
+
+A repository that leaves the box takes its Concept with it (`forget`),
+unless someone edited it. Turned off, a Concept is no longer written, and
+stays as it is.
+
 ## Turning it on and off
 
-Two settings for each repository, on its `CodeIndex` node, which
+Three settings for each repository, on its `CodeIndex` node, which
 stadeum/code's app shows in a repository's settings (`indexes` reads them
-with what the index holds, `settings` changes them, as the person):
+with what the index holds and the repository's Concept, `settings` changes
+them, as the person):
+
+- **Document**, off until a person turns it on (`document`). Turned on,
+  the next `document` writes the repository's Concept, and keeps it up as
+  its sources change. It needs no index: it is written from the
+  repository's own docs. `indexes` says the commit its files were read at
+  (`documented`), its name once written (`concept`), and `edited` when it
+  is left alone.
 
 - **Index**, off until a person turns it on (`indexing`). Turned on, the
   next `check` indexes the repository. Turned off, the next `check` takes
@@ -201,7 +259,9 @@ with what the index holds, `settings` changes them, as the person):
 ## What it needs
 
 - **`Repository` nodes**, with `url` and `head`. stadeum/code keeps them;
-  this package reads them by type name and requires no package.
+  this package reads them by type name and requires no package. A
+  repository's Concept also reads stadeum/code's `Workspace` nodes and
+  `Codebase`, and stadeum/pods' workspace Concepts, when the box has them.
 - **stakgraph on the server's PATH**, with the `graph` command
   (stakwork/stakgraph#1876). `requires.binaries` in `strut.yaml` names it,
   so strut reports it when it is missing, and `check` then indexes nothing
