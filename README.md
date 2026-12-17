@@ -325,8 +325,9 @@ What its features have cost is on the `CodeIndex`, `features_spent`.
 
 **What it costs: the first measurement** (2026-12-17, stakwork/strut-code-graph
 at a482ec9, its 11 indexed files without descriptions, `sonnet`, from no
-features). The agent read the README, `strut.yaml`, the folders and the
-main steps, and listed 3 features: 2 model calls, $0.05, 12 seconds. The
+features). In one command the agent read the README, `strut.yaml`, the
+folder listings and the heads of two steps, and listed 3 features: 2
+model calls, $0.05, 12 seconds. The
 run then sorted the last ten days' 10 changes (9 pull requests and the
 first commit) into them, wrote up the 3 features they touched and linked
 them to their files: 15 calls in all, **$0.43**, 77 seconds. Sorting cost
