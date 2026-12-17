@@ -151,6 +151,18 @@ async function boxOf(ctx: Ctx): Promise<Box> {
 /** A hash of a Concept's text as the graph holds it. */
 export const textOf = (page: Found) => hashOf(`${text(page.properties["description"]) ?? ""}\n${text(page.properties["docs"]) ?? ""}`);
 
+/**
+ * How a Concept's text is changed in place, as `graph/edit-node`'s config,
+ * so its history keeps each version: a Concept that has docs takes new
+ * docs only as an edit of them.
+ */
+export function textChange(page: Found, o: { description?: string; docs: string }): { node_data?: Record<string, string>; edits?: Array<{ old: string; new: string }> } {
+  const was = text(page.properties["docs"]);
+  const node_data = o.description !== undefined ? { description: o.description } : undefined;
+  if (!was) return { node_data: { ...node_data, docs: o.docs } };
+  return { ...(node_data ? { node_data } : {}), ...(was === o.docs ? {} : { edits: [{ old: was, new: o.docs }] }) };
+}
+
 /** This package wrote the Concept and nobody has changed it since. */
 const ours = (page: Found, index: Index | undefined) => !!index?.documentText && textOf(page) === index.documentText;
 
@@ -366,10 +378,7 @@ export async function documents(ctx: Ctx, cfg: { asked: Asked[]; answers: unknow
         ref = (await graph<{ ref_id: string }>(ctx, "create-node", { node_type: CONCEPT, node_data: { name: a.name, description, docs } })).ref_id;
       } else {
         ref = page.ref_id;
-        // In place, so its history keeps each version: a Concept's docs change with `edits`.
-        const was = text(page.properties["docs"]);
-        const change = !was ? { node_data: { description, docs } } : { node_data: { description }, ...(was === docs ? {} : { edits: [{ old: was, new: docs }] }) };
-        await graph(ctx, "edit-node", { ref_id: ref, ...change });
+        await graph(ctx, "edit-node", { ref_id: ref, ...textChange(page, { description, docs }) });
       }
       const now = (await concepts(ctx, [a.name])).get(a.name);
       if (!now) throw new Error(`${a.name} was written and is not in the graph`);

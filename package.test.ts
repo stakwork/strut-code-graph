@@ -26,9 +26,9 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { KINDS, LINKS, TYPES, codeId, filesIn, globRe, parsedSize, pending as pendingOf, plan, repeats, statusOf, wanted, wordsOf, type Ctx, type Have, type Index, type Parsed, type ParsedNode } from "./steps/_graph.ts";
 import { DESCRIBED, asks, estimate, next, promptFor, windows } from "./steps/_describe.ts";
-import { conceptName } from "./steps/_document.ts";
-import { SKIP, advance, bareName, changePromptFor, decisionOf, featureName, idsOf, isRead, listPromptFor, sizeOf, stamps, upkeep, withThemes } from "./steps/_features.ts";
-import { changesSince, commitText, githubRepo, pullRequestText, type GitHub } from "./steps/_github.ts";
+import { conceptName, textOf } from "./steps/_document.ts";
+import { SKIP, advance, bareName, changePromptFor, decisionOf, featureName, firstLists, idsOf, importances, isRead, listPromptFor, namedIn, sizeOf, stamps, summaryPromptFor, upkeep, withThemes, type Past } from "./steps/_features.ts";
+import { changeText, changesSince, commitText, githubRepo, pullRequestText, type GitHub } from "./steps/_github.ts";
 
 const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
 const HERE = resolve(".");
@@ -544,6 +544,43 @@ describe("what the features sweep reads and writes", () => {
     ], "one page of pull requests: its last one was updated before the checkpoint; a merge commit is known without asking");
   });
 
+  it("asks about no commit merged in from a branch: the merge that brought it is its change", async () => {
+    const calls: string[] = [];
+    const commit = (sha: string, parents: string[], seconds: number) => ({ sha, parents: parents.map((p) => ({ sha: p })), commit: { message: sha, committer: { date: at(seconds) } }, html_url: `https://github.com/acme/app/commit/${sha}` });
+    // The head merges #12's branch (b1, b2), and x1 went straight to main before it.
+    const commits = [commit("m12", ["x1", "b2"], 120), commit("b2", ["b1"], 90), commit("x1", ["x0"], 80), commit("b1", ["x0"], 70), commit("x0", [], 10)];
+    const gh: GitHub = {
+      owner: "acme",
+      repo: "app",
+      async get(path) {
+        calls.push(path);
+        if (path === "/pulls") return [{ number: 12, title: "Twelve", merged_at: at(120), updated_at: at(120), merge_commit_sha: "m12" }];
+        if (path === "/commits") return commits;
+        if (path.endsWith("/pulls")) return [];
+        throw new Error(`not asked for: ${path}`);
+      },
+    };
+    const found = await changesSince(gh, T, []);
+    assert.deepEqual(found.map((c) => c.id), ["x0", "x1", "#12"]);
+    assert.deepEqual(calls, ["/pulls", "/commits", "/commits/x1/pulls", "/commits/x0/pulls"], "b1 and b2 come with #12's merge");
+  });
+
+  it("asks for no comments a pull request says it has none of", async () => {
+    const calls: string[] = [];
+    const gh: GitHub = {
+      owner: "acme",
+      repo: "app",
+      async get(path) {
+        calls.push(path);
+        if (path === "/pulls/7") return { number: 7, title: "Seven", body: "", user: { login: "ada" }, comments: 0, review_comments: 0, html_url: "https://github.com/acme/app/pull/7" };
+        return [];
+      },
+    };
+    const { files } = await changeText(gh, { kind: "pull_request", id: "#7", number: 7, title: "Seven", url: "", at: T });
+    assert.deepEqual(files, []);
+    assert.deepEqual(calls.sort(), ["/pulls/7", "/pulls/7/commits", "/pulls/7/files", "/pulls/7/reviews"]);
+  });
+
   it("passes upkeep by with no model call: stakgraph's patterns, case-blind", async () => {
     assert.equal(upkeep("chore: tidy the scripts"), "^chore:");
     assert.equal(upkeep("Bump lodash from 4.17.20 to 4.17.21"), "^bump");
@@ -711,6 +748,64 @@ describe("what the features sweep reads and writes", () => {
     assert.deepEqual(githubRepo("https://github.com/stakwork/strut.git"), { owner: "stakwork", repo: "strut" });
     assert.equal(githubRepo("https://gitlab.com/acme/app"), undefined);
     assert.equal(githubRepo("file:///tmp/acme/app"), undefined);
+  });
+
+  it("reads the first list's files by the names of the features, whatever a name or a path holds", () => {
+    const names = ["Mail (a/b)", "Mail @home (a/b)"];
+    const got = firstLists(["Mail (a/b)@src/mail.ts", "Mail @home (a/b)@src/@types/home.ts", "Gone (a/b)@src/x.ts"], names);
+    assert.deepEqual([...got].map(([n, p]) => [n, [...p]]), [["Mail (a/b)", ["src/mail.ts"]], ["Mail @home (a/b)", ["src/@types/home.ts"]]]);
+  });
+
+  it("weighs a feature's files as stakgraph does: the share of its changes that touched each, higher when its write-up names it, and 1 for its first list's", () => {
+    const w = importances({
+      docs: "The cart lives in `src/cart.ts`; totals are in totals.ts.",
+      history: [["src/cart.ts", "src/price.ts"], ["src/cart.ts"], ["src/lib/totals.ts", "src/cart.ts"], ["src/cart.ts"]],
+      listed: ["src/checkout.ts"],
+    });
+    assert.deepEqual(Object.fromEntries(w), {
+      "src/cart.ts": 1, // named, and every change touched it: 0.5 + 1 × 0.5
+      "src/price.ts": 0.1225, // a quarter of the changes, not named: 0.25 × 0.49
+      "src/lib/totals.ts": 0.625, // named by its file's name: 0.5 + 0.25 × 0.5
+      "src/checkout.ts": 1, // its first list's
+    });
+    assert.equal(namedIn("src/a/b.ts", "see a/b.ts"), true);
+    assert.equal(namedIn("src/a/b.ts", "see c.ts"), false);
+    assert.equal(namedIn("src/a/b.ts", ""), false);
+  });
+
+  it("hands the model a feature's whole history, or its first 8 and last 100 changes, oldest first, and its write-up when it has one", () => {
+    const change = (n: number): Past => ({ kind: "pull_request", number: n, title: `Change ${n}`, at: new Date(Date.UTC(2026, 0, 1) + n * 3_600_000).toISOString(), summary: `Did ${n}.`, files: [`src/f${n}.ts`], declarations: [] });
+    const short = summaryPromptFor({
+      instructions: "Write it up.",
+      repository: "acme/shop",
+      name: "Cart",
+      description: "People fill a cart.",
+      docs: "",
+      history: [change(2), { kind: "commit", sha: "abcdef123", title: "Fix it", at: "2026-01-01T00:30:00Z", summary: "Fixed.", files: [], declarations: ["src/a.ts: fix"] }, change(1)],
+    });
+    assert.match(short, /^Write it up\.\n\nRepository: acme\/shop\nFeature: Cart\nDescription: People fill a cart\.\nChanges in its history: 3 \(2 pull requests, 1 commit\)\n/);
+    assert.match(short, /## Its whole history, oldest first\n\n### Commit abcdef1: Fix it\n\*\*Committed\*\*: 2026-01-01\n\*\*Summary\*\*: Fixed\.\n\*\*New declarations\*\*: src\/a\.ts: fix\n\n### Pull request #1: Change 1\n/);
+    assert.doesNotMatch(short, /Its write-up now/);
+    assert.match(short, /Write this feature's write-up from its history\.$/);
+    const long = summaryPromptFor({ instructions: "", repository: "acme/shop", name: "Cart", description: "d", docs: "It is a cart.", history: Array.from({ length: 120 }, (_, i) => change(i + 1)) });
+    assert.match(long, /## Its write-up now\n\nIt is a cart\.\n\n---/);
+    assert.match(long, /Changes in its history: 120 \(120 pull requests, 0 commits\)/);
+    assert.match(long, /The first 8 and the last 100 changes of its history, oldest first/);
+    assert.match(long, /### Pull request #8: Change 8\n[^#]*\n---\n\*\*\[A gap in the history[^\n]*\n---\n\n### Pull request #21: Change 21\n/);
+    assert.doesNotMatch(long, /#20: Change 20\n/);
+    assert.match(long, /Update this feature's write-up from its history, or answer `unchanged: true` when it still holds\.$/);
+  });
+
+  it("asks for each write-up in a workflow of its own, where its retry and onError apply, and reads the Feature Docs Concept whole", async () => {
+    const sweep = await readFile(join(HERE, "workflows", "feature-sweep.yaml"), "utf8");
+    assert.match(sweep, /name: Feature Docs/);
+    assert.match(sweep, /concurrency: 4\n\s+body:\n\s+id: feature\n\s+type: subflow\n\s+config:\n\s+workflow: feature-docs/);
+    assert.equal(sweep.trim().split(/\n  - id: /).at(-1)!.split("\n")[0], "links", "links is the sweep's last step");
+    const docs = await readFile(join(HERE, "workflows", "feature-docs.yaml"), "utf8");
+    assert.match(docs, /type: llm[\s\S]*options:\n\s+retry: \{ max: 1/);
+    const page = (await readFile(join(HERE, "concepts", "Feature Docs.md"), "utf8")).replace(/^---\n[\s\S]*?\n---\n/, "");
+    assert.ok(page.length <= 6000, `a Concept's default read takes it whole: ${page.length} characters`);
+    assert.match(page, /At most 6,000 characters/);
   });
 
   it("reads the Sorting Changes Concept whole, though it is longer than a Concept's default read", async () => {
@@ -1499,6 +1594,9 @@ describe("features on a strut server", () => {
   const sorts: string[] = [];
   /** What the stand-in model answers for a change, by the title it reads in the prompt. One that throws fails the call. */
   const decisions = new Map<string, () => unknown>();
+  /** Every write-up the stand-in model was asked for, and what it answers for a feature, by the name it reads in the prompt. */
+  const writeUps: string[] = [];
+  const docsFor = new Map<string, () => unknown>();
 
   // GitHub, as the stand-in holds it.
   const now = Date.now();
@@ -1599,6 +1697,14 @@ describe("features on a strut server", () => {
     await once("head", "graph/edit-node", { ref_id: repo!.ref_id, node_data: { head } });
   };
   const titleIn = (prompt: string) => /^# (?:Pull request #\d+|Commit \w+): (.+)$/m.exec(prompt)?.[1] ?? "";
+  const featureIn = (prompt: string) => /^Feature: (.+)$/m.exec(prompt)?.[1] ?? "";
+  const writeUpOf = (name: string) => writeUps.filter((p) => featureIn(p) === name).at(-1) ?? assert.fail(`no write-up asked for ${name}`);
+  /** Each file a feature links to, by repository and path, with its importance. */
+  const weights = async (name: string) => {
+    const page = (await concept(name))!;
+    const r = await once("importance", "graph/query", { cypher: "MATCH (c:Node)-[e:MODIFIES]->(f:Node) WHERE c.ref_id = $ref RETURN f.repo AS repo, f.path AS path, e.importance AS importance ORDER BY path", params: { ref: page.ref_id } });
+    return r.rows.map((row: any) => [row.repo === SHOP ? row.path : `${row.repo} ${row.path}`, Number(row.importance)]);
+  };
 
   before(async () => {
     delete process.env["STRUT_API_KEY"];
@@ -1625,6 +1731,11 @@ describe("features on a strut server", () => {
           ],
         };
       }
+      if (text.includes("this feature's write-up from its history")) {
+        writeUps.push(text);
+        const answer = docsFor.get(featureIn(text));
+        return answer ? answer() : { docs: `About ${featureIn(text)}.` };
+      }
       if (!text.includes("Sort this change into the repository's features.")) return undefined;
       sorts.push(text);
       const decide = decisions.get(titleIn(text));
@@ -1647,6 +1758,8 @@ describe("features on a strut server", () => {
     ]) {
       await once("file", "graph/create-node", { node_type: "CodeFile", node_data: { code_id: codeId(SHOP, `File:${path}`), repo: SHOP, path, name: path.split("/").pop(), hash: "h", description } });
     }
+    // Another repository's file of the same path: never linked to this one's features.
+    await once("other", "graph/create-node", { node_type: "CodeFile", node_data: { code_id: codeId("https://github.com/acme/other", "File:src/cart.ts"), repo: "https://github.com/acme/other", path: "src/cart.ts", name: "cart.ts", hash: "h" } });
     await once("page", "graph/create-node", { node_type: "Concept", node_data: { name: NAME, description: "A small shop on the web", docs: "Sells things to people." } });
     await once("theirs", "graph/create-node", { node_type: "Concept", node_data: { name: "Search (acme/shop)", description: "Someone's own notes on search" } });
     // Two merged in the last ten days, and one of them at the same second as upkeep; one merged long ago; one never merged; one commit straight to main.
@@ -1668,6 +1781,8 @@ describe("features on a strut server", () => {
       declarations: [{ file: "src/gift.ts", names: ["redeem"] }],
     }));
     decisions.set("Fix the search ranking", () => ({ actions: ["ignore"], existing: [], create: [], update: [], themes: ["ranking"], summary: "Ranks titles first.", reasoning: "No feature of its own." }));
+    docsFor.set("Shopping Cart", () => ({ docs: "The cart: `src/cart.ts`. Gift cards pay for it: `src/gift.ts`." }));
+    docsFor.set("Gift Cards", () => ({ docs: "Gift cards, redeemed in `src/gift.ts`." }));
   });
 
   after(async () => {
@@ -1714,12 +1829,23 @@ describe("features on a strut server", () => {
     assert.deepEqual(await features(), ["Gift Cards (acme/shop)", "Shopping Cart (acme/shop)"], "Search is someone else's Concept: not taken over");
     assert.equal((await concept("Search (acme/shop)"))!.properties["description"], "Someone's own notes on search");
     const cart = (await concept("Shopping Cart (acme/shop)"))!;
-    assert.equal(cart.properties["docs"], "The cart: `src/cart.ts`.");
+    assert.equal(cart.properties["docs"], "The cart: `src/cart.ts`. Gift cards pay for it: `src/gift.ts`.", "written up again from its history");
     assert.equal(cart.properties["description"], "People put things in a cart, pay with gift cards and see the total.", "changed by the change that needed it");
     assert.equal(cart.properties["unique_source_id"] ?? undefined, undefined, "no stamp strut would read as a page from git");
-    assert.deepEqual(await out("Concept", { name: "Shopping Cart (acme/shop)" }, ["CodeFile"]), ["MODIFIES cart.ts", "MODIFIES checkout.ts"], "a path not in the index is passed by");
-    const weights = await once("importance", "graph/query", { cypher: "MATCH (c:Node)-[e:MODIFIES]->(f:Node) WHERE c.ref_id = $ref RETURN f.path AS path, e.importance AS importance ORDER BY path", params: { ref: cart.ref_id } });
-    assert.deepEqual(weights.rows.map((r: any) => [r.path, Number(r.importance)]), [["src/cart.ts", 1], ["src/checkout.ts", 1]], "files the list named are the most important");
+    assert.deepEqual(await out("Concept", { name: "Shopping Cart (acme/shop)" }, ["CodeFile"]), ["MODIFIES cart.ts", "MODIFIES checkout.ts", "MODIFIES gift.ts"], "the files its list named and its changes touched; a path not in the index is passed by");
+    assert.deepEqual(await weights("Shopping Cart (acme/shop)"), [["src/cart.ts", 1], ["src/checkout.ts", 1], ["src/gift.ts", 0.75]], "its list's files are 1; gift.ts, in one of its two changes and named in its write-up, 0.5 + 0.5 × 0.5; by this repository's paths only");
+    assert.deepEqual(await weights("Gift Cards (acme/shop)"), [["src/cart.ts", 0.49], ["src/gift.ts", 1]], "both in its one change; only gift.ts named in its write-up");
+
+    // A write-up for each feature a change touched, from its history; the first list's from its own words, a new one from nothing.
+    assert.deepEqual(writeUps.map(featureIn).sort(), ["Gift Cards", "Shopping Cart"], "one call each, and none for a feature no change touched");
+    const cartUp = writeUpOf("Shopping Cart");
+    assert.match(cartUp, /You are writing SUCCINCT documentation for one feature/, "the Feature Docs Concept's words");
+    assert.match(cartUp, /^Repository: acme\/shop\nFeature: Shopping Cart\nDescription: People put things in a cart, pay with gift cards and see the total\.\nChanges in its history: 2 \(2 pull requests, 0 commits\)$/m);
+    assert.match(cartUp, /## Its write-up now\n\nThe cart: `src\/cart\.ts`\.\n/);
+    assert.match(cartUp, /### Pull request #1: Add a cart\n\*\*Merged\*\*: \S+\n\*\*Summary\*\*: Adds a cart\.\n\*\*Files changed\*\*: src\/cart\.ts, src\/missing\.ts\n\n### Pull request #2: Gift cards\n[\s\S]*\*\*New declarations\*\*: src\/gift\.ts: redeem/);
+    assert.match(cartUp, /Update this feature's write-up from its history, or answer `unchanged: true` when it still holds\.$/);
+    assert.match(writeUpOf("Gift Cards"), /Write this feature's write-up from its history\.$/);
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["docs"], "Gift cards, redeemed in `src/gift.ts`.");
 
     // Oldest first, one call each; upkeep with none; the one at the same second after it, by number.
     assert.deepEqual(sorts.map(titleIn), ["Add a cart", "Gift cards", "Fix the search ranking"]);
@@ -1750,6 +1876,9 @@ describe("features on a strut server", () => {
     assert.deepEqual(await out("CodeChange", { repo: SHOP, sha: "d1" }, ["Concept", "CodeFile"]), ["MODIFIES search.ts"]);
 
     const idx = await index();
+    const hashes = stamps(idx["feature_text"]);
+    for (const name of ["Shopping Cart (acme/shop)", "Gift Cards (acme/shop)"]) assert.equal(hashes.get(name), textOf((await concept(name))!), `${name}'s write-up is the sweep's: its hash kept`);
+    assert.deepEqual(idx["feature_files"], ["Shopping Cart (acme/shop)@src/cart.ts", "Shopping Cart (acme/shop)@src/checkout.ts"], "its first list's files the index holds, kept for when it is rebuilt");
     assert.equal(idx["swept"], new Date(ago(1)).toISOString(), "read up to the newest change");
     assert.equal(idx["swept_head"], "h1");
     assert.equal(idx["changes_left"] ?? undefined, undefined);
@@ -1767,21 +1896,44 @@ describe("features on a strut server", () => {
     assert.deepEqual({ requests: requests.length, lists: lists.length, sorts: sorts.length }, seen);
   });
 
+  it("writes nothing when the model says a feature's write-up still holds", async () => {
+    merged(10, "Cart badge", 0, ["src/cart.ts"]);
+    decisions.set("Cart badge", () => ({ actions: ["add"], existing: ["shopping-cart"], create: [], update: [], themes: [], summary: "Shows a badge.", reasoning: "r" }));
+    docsFor.set("Shopping Cart", () => ({ unchanged: true }));
+    const was = (await concept("Shopping Cart (acme/shop)"))!;
+    const kept = (await index())["feature_text"];
+    const asked = writeUps.length;
+    await setHead("h1b");
+    await run();
+    assert.equal(writeUps.length, asked + 1, "one write-up asked for");
+    assert.match(writeUpOf("Shopping Cart"), /Changes in its history: 3 [\s\S]*### Pull request #10: Cart badge/);
+    const now = (await concept("Shopping Cart (acme/shop)"))!;
+    assert.deepEqual({ docs: now.properties["docs"], description: now.properties["description"] }, { docs: was.properties["docs"], description: was.properties["description"] });
+    assert.deepEqual((await index())["feature_text"], kept);
+    docsFor.set("Shopping Cart", () => ({ docs: "The cart: `src/cart.ts`. Gift cards pay for it: `src/gift.ts`." }));
+  });
+
   it("sorts a new pull request with one call, and leaves a feature someone edited as they wrote it", async () => {
     const gift = (await concept("Gift Cards (acme/shop)"))!;
     await once("hand-edit", "graph/edit-node", { ref_id: gift.ref_id, node_data: { description: "Gift cards, as our team says it" } });
     merged(6, "Gift card balance", 0, ["src/gift.ts"]);
     decisions.set("Gift card balance", () => ({ actions: ["add"], existing: ["gift-cards"], create: [], update: [{ id: "gift-cards", description: "People pay with gift cards and see their balance." }], themes: [], summary: "Shows a balance.", reasoning: "r" }));
     await setHead("h2");
-    const seen = { lists: lists.length, sorts: sorts.length };
+    const seen = { lists: lists.length, sorts: sorts.length, writeUps: writeUps.length };
     await run();
     assert.deepEqual({ lists: lists.length - seen.lists, sorts: sorts.length - seen.sorts }, { lists: 0, sorts: 1 }, "one sorting call, and no first list again");
     assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["description"], "Gift cards, as our team says it");
     assert.deepEqual(await out("CodeChange", { repo: SHOP, number: 6 }, ["Concept"]), ["TOUCHES Gift Cards (acme/shop)"], "its history still grows");
+    assert.equal(writeUps.length - seen.writeUps, 0, "no write-up asked for a feature someone edited");
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["docs"], "Gift cards, redeemed in `src/gift.ts`.");
+    // Edited while its write-up was being written: left as they wrote it, and said so.
+    const late = await once("late", "stadeum/code-graph/summaries", { url: SHOP, asked: [{ name: "Gift Cards (acme/shop)" }], answers: [{ docs: "Not theirs." }] });
+    assert.deepEqual({ written: late.written, edited: late.edited }, { written: [], edited: ["Gift Cards (acme/shop)"] });
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["docs"], "Gift cards, redeemed in `src/gift.ts`.");
     assert.equal((await index())["swept_head"], "h2");
   });
 
-  it("stops at a change whose call failed, and reads it again first at the next run", async () => {
+  it("stops at a change whose call failed, and reads it again first at the next run; leaves out a write-up whose call failed", async () => {
     merged(7, "Breaks the model", 0, ["src/cart.ts"]);
     merged(8, "After the break", 0, ["src/cart.ts"]);
     pulls.find((p) => p.number === 8)!.merged_at = pulls.find((p) => p.number === 8)!.updated_at = new Date(Date.parse(pulls.find((p) => p.number === 7)!.merged_at!) + 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -1803,11 +1955,39 @@ describe("features on a strut server", () => {
     idx = await index();
     assert.deepEqual({ left: Number(idx["changes_left"]), head: idx["swept_head"] }, { left: 1, head: "h2" });
     assert.equal(titleIn(sorts.at(-1)!), "Breaks the model");
+    // A write-up's call that fails is tried once more, then left out: the run goes on.
+    const docs = (await concept("Shopping Cart (acme/shop)"))!.properties["docs"];
+    const asked = writeUps.length;
+    docsFor.set("Shopping Cart", () => {
+      throw new Error("the model is down");
+    });
     await run();
+    assert.equal(writeUps.length - asked, 2, "tried twice");
+    assert.equal((await concept("Shopping Cart (acme/shop)"))!.properties["docs"], docs, "its write-up stays as it was");
+    docsFor.set("Shopping Cart", () => ({ docs: "The cart: `src/cart.ts`. Gift cards pay for it: `src/gift.ts`." }));
     idx = await index();
     assert.deepEqual({ left: idx["changes_left"] ?? undefined, head: idx["swept_head"] }, { left: undefined, head: "h3" });
     assert.equal(titleIn(sorts.at(-1)!), "After the break");
-    assert.equal((await find("CodeChange", { repo: SHOP })).length, 7);
+    assert.equal((await find("CodeChange", { repo: SHOP })).length, 8);
+  });
+
+  it("puts every link back after the index is rebuilt from nothing: by repository and path, weighed as before", async () => {
+    const before = { cart: await weights("Shopping Cart (acme/shop)"), gift: await weights("Gift Cards (acme/shop)"), change: await out("CodeChange", { repo: SHOP, number: 2 }, ["Concept", "CodeFile"]) };
+    // The index taken out and written again: each file a new node, with no links.
+    for (const f of await find("CodeFile", { repo: SHOP })) {
+      await once("erase", "graph/delete-node", { ref_id: f.ref_id, reason: "index rebuilt" });
+      const { code_id, repo, path, name, hash, description } = f.properties;
+      await once("rewrite", "graph/create-node", { node_type: "CodeFile", node_data: { code_id, repo, path, name, hash, description } });
+    }
+    assert.deepEqual(await weights("Shopping Cart (acme/shop)"), [], "the links went with the old files");
+    await setHead("h3b");
+    const seen = { sorts: sorts.length, writeUps: writeUps.length };
+    await run();
+    assert.deepEqual({ sorts: sorts.length, writeUps: writeUps.length }, seen, "nothing new to sort or write up");
+    assert.deepEqual(await weights("Shopping Cart (acme/shop)"), before.cart);
+    assert.deepEqual(before.cart, [["src/cart.ts", 1], ["src/checkout.ts", 1], ["src/gift.ts", 0.625]], "gift.ts in one of its four changes, and named in its write-up");
+    assert.deepEqual(await weights("Gift Cards (acme/shop)"), before.gift);
+    assert.deepEqual(await out("CodeChange", { repo: SHOP, number: 2 }, ["Concept", "CodeFile"]), before.change);
   });
 
   it("stops when Features is turned off, and goes off with the index", async () => {
@@ -1822,5 +2002,29 @@ describe("features on a strut server", () => {
     await once("features-on-again", "stadeum/code-graph/settings", { repository: SHOP, features: true });
     const idx = await once("index-off", "stadeum/code-graph/settings", { repository: SHOP, index: false });
     assert.deepEqual({ index: idx.index, features: idx.features }, { index: false, features: false });
+  });
+
+  it("keeps a repository's features, changes and where its sweep had come when only its index is turned off", async () => {
+    const kept = await index();
+    // As `check` hands it on once the index is off.
+    const gone = await once("index-forget", "stadeum/code-graph/forget", { url: SHOP });
+    assert.deepEqual({ features: gone.features, changes: gone.changes }, { features: undefined, changes: undefined });
+    assert.deepEqual(await features(), ["Gift Cards (acme/shop)", "Shopping Cart (acme/shop)"]);
+    assert.equal((await find("CodeChange", { repo: SHOP })).length, 8);
+    const idx = await index();
+    for (const k of ["feature_text", "feature_files", "swept", "swept_ids", "themes"]) assert.deepEqual(idx[k], kept[k], k);
+    assert.equal(idx["commit"] ?? undefined, undefined, "its index is gone");
+  });
+
+  it("takes a repository's features and changes with it when it leaves the box, except a feature someone edited", async () => {
+    assert.ok(await concept("Shopping Cart (acme/shop)"));
+    const [repo] = await find("Repository", { url: SHOP });
+    await once("leave", "graph/delete-node", { ref_id: repo!.ref_id, reason: "left its last workspace" });
+    for (let i = 0; i < 400 && (await find("CodeIndex", { repo: SHOP })).length; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal((await find("CodeIndex", { repo: SHOP })).length, 0, "its CodeIndex is gone");
+    assert.equal(await concept("Shopping Cart (acme/shop)"), undefined, "its feature goes with it");
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["description"], "Gift cards, as our team says it", "someone's edit stays");
+    assert.equal((await concept("Search (acme/shop)"))!.properties["description"], "Someone's own notes on search", "never its own");
+    assert.equal((await find("CodeChange", { repo: SHOP })).length, 0, "its changes go with it");
   });
 });

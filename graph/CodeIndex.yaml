@@ -69,6 +69,10 @@ attributes:
   # text>`: one whose text is not that was edited by someone, and is left
   # alone. Also which Concepts are its features.
   feature_text: ?list
+  # The files its first list named for each feature, `<name>@<path>`: each
+  # feature's link to them keeps importance 1, and is written again when the
+  # index is rebuilt.
+  feature_files: ?list
 key_spec: repo
 index: [repo]
 title_key: repo

@@ -1,4 +1,4 @@
-description: Read a repo's merged pull requests and commits since the last one read, oldest first, and sort each into its features.
+description: Read a repo's merged pull requests and commits since the last one read, oldest first, sort each into its features, write up the features they touched and put their links to the code right.
 input:
   url:
     type: string
@@ -31,3 +31,43 @@ steps:
           input:
             url: "{{ input.url }}"
             change: "{{ $current }}"
+  # How a write-up is written: a Concept, so it is changed with no release.
+  - id: page
+    type: context/concept
+    config:
+      name: Feature Docs
+      tool: ""
+  # A prompt for each feature a change touched this run: none when none was.
+  - id: prompts
+    type: summary-prompts
+    config:
+      url: "{{ input.url }}"
+      applied: "{{ sort }}"
+      instructions: "{{ page.text }}"
+  # One call for each, four at a time, each in a workflow of its own so its
+  # retry and onError apply: a call that fails twice is left out.
+  - id: write
+    type: foreach
+    config:
+      items: "{{ prompts.prompts }}"
+      concurrency: 4
+      body:
+        id: feature
+        type: subflow
+        config:
+          workflow: feature-docs
+          input:
+            prompt: "{{ $current }}"
+  - id: summaries
+    type: summaries
+    config:
+      url: "{{ input.url }}"
+      asked: "{{ prompts.asked }}"
+      answers: "{{ write }}"
+      edited: "{{ prompts.edited }}"
+  # Last, every sweep: the features' and changes' links to the code, put right.
+  - id: links
+    type: links
+    config:
+      url: "{{ input.url }}"
+      touched: "{{ prompts.features }}"

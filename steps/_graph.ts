@@ -241,6 +241,8 @@ export interface Index {
   featuresSpent?: number;
   /** Each feature Concept as the sweep last wrote it: `<name>@<hash of its text>`. */
   featureText?: string[];
+  /** The files the first list named for each feature, `<name>@<path>`. */
+  featureFiles?: string[];
 }
 
 const strings = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined);
@@ -277,6 +279,7 @@ const toIndex = (n: Found): Index => {
     changesLeft: num(p["changes_left"]),
     featuresSpent: num(p["features_spent"]),
     featureText: strings(p["feature_text"]),
+    featureFiles: strings(p["feature_files"]),
   };
   return { ref_id: n.ref_id, repo: text(p["repo"]) ?? "", ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) };
 };
@@ -520,7 +523,7 @@ export function plan(want: Map<string, Want>, have: Map<string, Have>): Plan {
   return p;
 }
 
-interface EdgeLink {
+export interface EdgeLink {
   source: string;
   target: string;
   edge_type: string;
@@ -539,6 +542,17 @@ async function edgesOf(ctx: Ctx, ids: string[], among: string[]): Promise<EdgeLi
     return [...(await edgesOf(ctx, ids, among.slice(0, half))), ...(await edgesOf(ctx, ids, among.slice(half)))];
   }
   return edges;
+}
+
+/** Every edge between two of `ids`, or one of them and one of `among`, each once, read in pieces as large as the graph takes. */
+export async function edgesAmong(ctx: Ctx, ids: string[], among: string[]): Promise<EdgeLink[]> {
+  const out = new Map<string, EdgeLink>();
+  for (const some of chunks(ids, 1000)) {
+    for (const part of among.length ? chunks(among, 5000) : [[]]) {
+      for (const e of await edgesOf(ctx, some, part)) out.set(`${e.source} ${e.edge_type} ${e.target}`, e);
+    }
+  }
+  return [...out.values()];
 }
 
 const split = (link: string): [string, string] => {
@@ -879,6 +893,7 @@ export const statusOf = (url: string, i: Index | undefined): Status => {
     sweptHead: _head,
     themes: _themes,
     featureText,
+    featureFiles: _files,
     changesLeft,
     featuresSpent,
     ...rest

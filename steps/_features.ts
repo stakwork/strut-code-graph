@@ -11,12 +11,18 @@
  * pull request and each commit made straight to the default branch is read
  * from GitHub, oldest first, one at a time, and one call says which
  * features it belongs to, which it starts, and which it changes the
- * description of. Each change becomes a `CodeChange`.
+ * description of. Each change becomes a `CodeChange`. At the end of each
+ * sweep, each feature a change touched gets its write-up (`docs`) written
+ * again from its history, and every link of the repository's features and
+ * changes to its files is put right: a feature's `MODIFIES` to each
+ * `CodeFile`, weighted by `importance`, as stakgraph's `linkConceptsToFiles`
+ * weighs it.
  *
  * The model is called only from strut's `llm` step, in the workflows: this
  * package's steps stand either side of it, one building the prompt and one
  * reading the answer. What the model is told is in Concepts (`Finding
- * Features`, `Sorting Changes`), read by the workflows and handed in.
+ * Features`, `Sorting Changes`, `Feature Docs`), read by the workflows and
+ * handed in.
  *
  * What a sweep keeps is on the repository's `CodeIndex`: where it has read
  * to (`swept`, and `swept_ids` at exactly that time), the changes found and
@@ -33,8 +39,8 @@
  * Concept, and two repositories' "Authentication" would be one. A name that
  * is someone else's Concept already is never taken over.
  */
-import { all, chunks, codeId, ENDPOINT, FILE, graph, indexes, PAGE, record, repositories, text, type Ctx, type Found, type Index } from "./_graph.js";
-import { conceptName, concepts, line, textOf } from "./_document.js";
+import { all, chunks, codeId, edgesAmong, ENDPOINT, FILE, graph, indexes, PAGE, record, repositories, text, type Ctx, type Found, type Index } from "./_graph.js";
+import { conceptName, concepts, line, textChange, textOf } from "./_document.js";
 import { changesSince, changeText, github, githubRepo, iso, type Change } from "./_github.js";
 
 export const CHANGE = "CodeChange";
@@ -84,6 +90,17 @@ export function stamps(list: string[] | undefined): Map<string, string> {
   return out;
 }
 
+/** `feature_files`' entries, `<name>@<path>`, as each feature's paths, by name: each entry read against the names it may start with. */
+export function firstLists(list: string[] | undefined, names: string[]): Map<string, Set<string>> {
+  const longest = [...names].sort((a, b) => b.length - a.length);
+  const out = new Map<string, Set<string>>();
+  for (const entry of list ?? []) {
+    const name = longest.find((n) => entry.startsWith(`${n}@`));
+    if (name) (out.get(name) ?? out.set(name, new Set()).get(name)!).add(entry.slice(name.length + 1));
+  }
+  return out;
+}
+
 /** Short ids for the model, one per name: the name as a slug, made unique. */
 export function idsOf(names: string[]): string[] {
   const used = new Set<string>();
@@ -107,7 +124,11 @@ const costOf = (answer: unknown): number => {
 };
 
 /** A run's cost added to what the repository's features have cost. */
-const spent = (index: Index | undefined, cost: number): Record<string, number> => (cost > 0 ? { features_spent: Math.round(((index?.featuresSpent ?? 0) + cost) * 10000) / 10000 } : {});
+const spent = (index: Index | undefined, cost: number): Record<string, number> => (cost > 0 ? { features_spent: round((index?.featuresSpent ?? 0) + cost) } : {});
+
+const round = (n: number) => Math.round(n * 10000) / 10000;
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x) : []);
 
 // ── where the sweep has read to ───────────────────────────────────────────
 
@@ -157,6 +178,8 @@ export interface Feature {
   name: string;
   ref_id: string;
   description: string;
+  /** Its write-up. */
+  docs: string;
   /** Its text is as the sweep last wrote it: not someone's edit. */
   ours: boolean;
 }
@@ -168,7 +191,7 @@ async function featuresOf(ctx: Ctx, index: Index | undefined): Promise<Feature[]
   const pages = await concepts(ctx, [...stamp.keys()]);
   return [...stamp].flatMap(([name, hash]) => {
     const page = pages.get(name);
-    return page ? [{ name, ref_id: page.ref_id, description: text(page.properties["description"]) ?? "", ours: textOf(page) === hash }] : [];
+    return page ? [{ name, ref_id: page.ref_id, description: text(page.properties["description"]) ?? "", docs: text(page.properties["docs"]) ?? "", ours: textOf(page) === hash }] : [];
   });
 }
 
@@ -373,8 +396,8 @@ export interface Seeded {
  * Write a first list, `{ features: [{ name, description, docs, files }] }`:
  * a Concept for each feature under the repository's Concept, linked to the
  * `CodeFile` nodes it named (by repository and path, `MODIFIES` with
- * `importance` 1; a path not in the index is passed by), and the
- * checkpoint `lookback_days` back. A call that did not answer lists
+ * `importance` 1; a path not in the index is passed by, and the rest are kept
+ * in `feature_files` for `links`), and the checkpoint `lookback_days` back. A call that did not answer lists
  * nothing and waits for the repository's head to move, so a call that
  * keeps failing does not keep spending.
  */
@@ -393,7 +416,7 @@ export async function seed(ctx: Ctx, cfg: { asked?: ListAsked; answer?: unknown;
       continue;
     }
     const refs = new Map<string, string>();
-    const files = new Map<string, Set<string>>();
+    const named = new Map<string, Set<string>>();
     for (const f of answer.features as Array<{ name?: unknown; description?: unknown; docs?: unknown; files?: unknown }>) {
       const name = featureName(String(f?.name ?? ""), repository);
       const description = line(f?.description);
@@ -408,24 +431,16 @@ export async function seed(ctx: Ctx, cfg: { asked?: ListAsked; answer?: unknown;
         refs.set(name, made);
         out.listed.push(name);
       }
-      const ref = refs.get(name)!;
-      files.set(ref, new Set([...(files.get(ref) ?? []), ...paths]));
+      named.set(name, new Set([...(named.get(name) ?? []), ...paths]));
     }
-    const at = await filesAt(ctx, a.url, [...files.values()].flatMap((s) => [...s]));
-    const triplets: Triplet[] = [...files].flatMap(([ref, paths]) =>
-      [...paths].flatMap((path) =>
-        at.has(path)
-          ? [{ source_ref_id: ref, target_ref_id: at.get(path)!, edge_type: MODIFIES, edge_data: { importance: 1 }, create_schema_if_missing: true }]
-          : [],
-      ),
-    );
-    // A Concept is strut's type, so no package may carry a rule from it: the first link writes it.
-    await link(ctx, triplets);
-    out.linked += triplets.length;
+    // The files each feature's list named that the index holds: kept, so each link to them is written again after the index is rebuilt.
+    const at = await filesAt(ctx, a.url, [...named.values()].flatMap((s) => [...s]));
+    const feature_files = [...named].flatMap(([name, paths]) => [...paths].filter((p) => at.has(p)).map((p) => `${name}@${p}`));
     const feature_text = await stampsNow(ctx, new Map(), [], out.listed.filter((n) => refs.has(n)));
     const from = new Date(Date.now() - (cfg.lookback_days ?? LOOKBACK_DAYS) * 86_400_000).toISOString();
     const unset = [...(index?.sweptIds ? ["swept_ids"] : []), ...(index?.sweptHead ? ["swept_head"] : [])];
-    await record(ctx, a.url, index, { swept: from, ...(feature_text.length ? { feature_text } : {}), ...spent(index, cost) }, unset);
+    await record(ctx, a.url, index, { swept: from, ...(feature_text.length ? { feature_text } : {}), ...(feature_files.length ? { feature_files } : {}), ...spent(index, cost) }, unset);
+    out.linked += (await links(ctx, { url: a.url })).linked;
     out.sweep.push(a.url);
   }
   out.cost = Math.round(out.cost * 10000) / 10000;
@@ -514,15 +529,15 @@ export interface ChangePrepared {
   why?: string;
 }
 
-/** How many changes each feature has, by its ref_id. */
-async function changeCounts(ctx: Ctx, url: string, features: string[]): Promise<Map<string, number>> {
-  const out = new Map<string, number>();
+/** Each feature's history, the `CodeChange` nodes that TOUCH it, by the feature's ref_id. */
+async function changesOf(ctx: Ctx, url: string, features: string[]): Promise<Map<string, Found[]>> {
+  const out = new Map<string, Found[]>();
   if (!features.length) return out;
   const wanted = new Set(features);
-  const refs = (await all(ctx, CHANGE, { repo: url })).map((n) => n.ref_id);
-  for (const among of chunks(refs, 5000)) {
-    const { edges } = await graph<{ edges: Array<{ source: string; target: string; edge_type: string }> }>(ctx, "graph-edges", { ref_ids: features, among });
-    for (const e of edges) if (e.edge_type === TOUCHES && wanted.has(e.target)) out.set(e.target, (out.get(e.target) ?? 0) + 1);
+  const changes = new Map((await all(ctx, CHANGE, { repo: url })).map((n) => [n.ref_id, n]));
+  for (const e of await edgesAmong(ctx, features, [...changes.keys()])) {
+    const c = changes.get(e.source);
+    if (e.edge_type === TOUCHES && c && wanted.has(e.target)) (out.get(e.target) ?? out.set(e.target, []).get(e.target)!).push(c);
   }
   return out;
 }
@@ -547,12 +562,12 @@ export async function changePrompt(ctx: Ctx, cfg: { url: string; change: Swept; 
   const { text: change, files } = await changeText(gh, cfg.change);
   const repository = conceptName(cfg.url);
   const features = await featuresOf(ctx, index);
-  const counts = await changeCounts(ctx, cfg.url, features.map((f) => f.ref_id));
+  const history = await changesOf(ctx, cfg.url, features.map((f) => f.ref_id));
   const ids = idsOf(features.map((f) => bareName(f.name, repository)));
   const prompt = changePromptFor({
     instructions: cfg.instructions ?? "",
     repository,
-    features: features.map((f, i) => ({ id: ids[i]!, name: bareName(f.name, repository), description: f.description, changes: counts.get(f.ref_id) ?? 0 })),
+    features: features.map((f, i) => ({ id: ids[i]!, name: bareName(f.name, repository), description: f.description, changes: history.get(f.ref_id)?.length ?? 0 })),
     themes: index?.themes ?? [],
     change,
   });
@@ -693,7 +708,7 @@ export async function apply(ctx: Ctx, cfg: { url: string; change: Swept; feature
         out.taken.push(f.name);
         continue;
       }
-      current.set(f.name, { name: f.name, ref_id: ref, description: f.description, ours: true });
+      current.set(f.name, { name: f.name, ref_id: ref, description: f.description, docs: "", ours: true });
       out.created.push(f.name);
       written.push(f.name);
       touch.add(f.name);
@@ -736,4 +751,310 @@ export async function apply(ctx: Ctx, cfg: { url: string; change: Swept; feature
   }
   await record(ctx, cfg.url, index, set, unset);
   return { ...out, read: true, ...(cfg.skipped ? { skipped: cfg.skipped } : {}) };
+}
+
+// ── write-ups ─────────────────────────────────────────────────────────────
+
+/** How much of a feature's history a write-up's prompt hands over: all of it, or its first and its last changes (stakgraph's summarizer). */
+export const FIRST_CHANGES = 8;
+export const LAST_CHANGES = 100;
+
+/** One change of a feature's history, as a write-up's prompt reads it. */
+export interface Past {
+  kind: string;
+  number?: number;
+  sha?: string;
+  title: string;
+  at: string;
+  summary: string;
+  files: string[];
+  declarations: string[];
+}
+
+const pastOf = (n: Found): Past => {
+  const p = n.properties;
+  const number = typeof p["number"] === "number" ? p["number"] : Number(p["number"]);
+  return {
+    kind: text(p["kind"]) ?? "pull_request",
+    ...(Number.isFinite(number) ? { number } : {}),
+    ...(text(p["sha"]) ? { sha: text(p["sha"]) } : {}),
+    title: text(p["title"]) ?? "",
+    at: text(p["at"]) ?? "",
+    summary: text(p["summary"]) ?? "",
+    files: strings(p["files"]),
+    declarations: strings(p["declarations"]),
+  };
+};
+
+const oldestFirst = (a: Past, b: Past) => Date.parse(a.at) - Date.parse(b.at) || (a.number ?? 0) - (b.number ?? 0) || (a.sha ?? "").localeCompare(b.sha ?? "");
+
+/** One change, for a write-up's prompt (stakgraph's `formatPRForSummary` and `formatCommitForSummary`). */
+export function pastText(c: Past): string {
+  const head = c.kind === "commit" ? `### Commit ${(c.sha ?? "").slice(0, 7)}: ${c.title}\n**Committed**: ${c.at.slice(0, 10)}` : `### Pull request #${c.number ?? "?"}: ${c.title}\n**Merged**: ${c.at.slice(0, 10)}`;
+  const files = c.files.length > 30 ? `${c.files.slice(0, 20).join(", ")} ... (${c.files.length - 20} more)` : c.files.join(", ");
+  return [head, `**Summary**: ${c.summary}`, ...(files ? [`**Files changed**: ${files}`] : []), ...(c.declarations.length ? [`**New declarations**: ${c.declarations.join("; ")}`] : [])].join("\n");
+}
+
+/** What the model is told when the Concept that says how is not there to read. */
+const DOCS_FALLBACK =
+  "Write a short, high-level write-up of this software feature for the developers who work on it, in markdown, at most 6,000 characters: an overview, its core files and what each is for, its main parts, endpoints and data models. No code. Answer `docs`, or `unchanged: true` when its write-up still holds.";
+
+/** The whole prompt of one feature's write-up (stakgraph's `buildSummaryPrompt`): the history, oldest first, cut to its first and last changes when it is long. */
+export function summaryPromptFor(o: { instructions: string; repository: string; name: string; description: string; docs: string; history: Past[] }): string {
+  const all = [...o.history].sort(oldestFirst);
+  const cut = all.length > FIRST_CHANGES + LAST_CHANGES;
+  const shown = cut ? [...all.slice(0, FIRST_CHANGES), ...all.slice(-LAST_CHANGES)] : all;
+  const pulls = all.filter((c) => c.kind !== "commit").length;
+  const gap = `\n\n---\n**[A gap in the history: what follows are its ${LAST_CHANGES} most recent changes]**\n---`;
+  return [
+    o.instructions.trim() || DOCS_FALLBACK,
+    "",
+    `Repository: ${o.repository}`,
+    `Feature: ${o.name}`,
+    `Description: ${o.description}`,
+    `Changes in its history: ${all.length} (${pulls} ${pulls === 1 ? "pull request" : "pull requests"}, ${all.length - pulls} ${all.length - pulls === 1 ? "commit" : "commits"})`,
+    ...(o.docs.trim() ? ["", "## Its write-up now", "", o.docs.trim(), "", "---"] : []),
+    "",
+    cut ? `## The first ${FIRST_CHANGES} and the last ${LAST_CHANGES} changes of its history, oldest first` : "## Its whole history, oldest first",
+    "",
+    shown.map((c, i) => pastText(c) + (cut && i === FIRST_CHANGES - 1 ? gap : "")).join("\n\n"),
+    "",
+    "---",
+    "",
+    o.docs.trim()
+      ? "Update this feature's write-up from its history, or answer `unchanged: true` when it still holds."
+      : "Write this feature's write-up from its history.",
+  ].join("\n");
+}
+
+export interface SummaryPrepared {
+  /** One prompt for each feature to write up. */
+  prompts: string[];
+  /** Which feature each prompt is about, beside it. */
+  asked: Array<{ name: string }>;
+  /** Every feature a change touched this run: their links are weighed again. */
+  features: string[];
+  /** Features someone edited: not asked about, and left as they are. */
+  edited: string[];
+}
+
+/**
+ * The write-ups' first step, at the end of a sweep: a prompt for each feature
+ * a change touched this run (`apply`'s answers, `touched`, `created` and
+ * `updated`), from its name, description, write-up and history. A feature
+ * someone edited is not asked about.
+ */
+export async function summaryPrompts(ctx: Ctx, cfg: { url: string; applied?: unknown[]; instructions?: string }): Promise<SummaryPrepared> {
+  const names = new Set<string>();
+  for (const a of cfg.applied ?? []) {
+    const x = a as Partial<Applied> | undefined;
+    if (x?.read) for (const name of [...(x.touched ?? []), ...(x.created ?? []), ...(x.updated ?? [])]) names.add(name);
+  }
+  if (!names.size) return { prompts: [], asked: [], features: [], edited: [] };
+  const features = (await featuresOf(ctx, (await indexes(ctx)).get(cfg.url))).filter((f) => names.has(f.name));
+  const ours = features.filter((f) => f.ours);
+  const history = await changesOf(ctx, cfg.url, ours.map((f) => f.ref_id));
+  const repository = conceptName(cfg.url);
+  return {
+    prompts: ours.map((f) =>
+      summaryPromptFor({ instructions: cfg.instructions ?? "", repository, name: bareName(f.name, repository), description: f.description, docs: f.docs, history: (history.get(f.ref_id) ?? []).map(pastOf) }),
+    ),
+    asked: ours.map((f) => ({ name: f.name })),
+    features: features.map((f) => f.name),
+    edited: features.filter((f) => !f.ours).map((f) => f.name),
+  };
+}
+
+export interface Summarized {
+  written: string[];
+  /** The model said the write-up still holds. */
+  unchanged: string[];
+  /** Features someone edited: left as they are. */
+  edited: string[];
+  failed: Array<{ name: string; why: string }>;
+  cost: number;
+}
+
+/**
+ * Write each answer, `{ docs }` or `{ unchanged: true }`, onto its feature,
+ * in place, and keep the hash of its text in `feature_text`. A feature whose
+ * text is no longer as the sweep wrote it was edited by someone and is left
+ * alone. Each call's cost is added to `features_spent` as its answer is read.
+ */
+export async function summaries(ctx: Ctx, cfg: { url: string; asked?: Array<{ name: string }>; answers?: unknown[]; edited?: string[] }): Promise<Summarized> {
+  const out: Summarized = { written: [], unchanged: [], edited: [...(cfg.edited ?? [])], failed: [], cost: 0 };
+  const asked = cfg.asked ?? [];
+  if (!asked.length) return out;
+  let index = (await indexes(ctx)).get(cfg.url);
+  const stamp = stamps(index?.featureText);
+  const pages = await concepts(ctx, asked.map((a) => a.name));
+  for (const [i, a] of asked.entries()) {
+    const answer = cfg.answers?.[i] as { docs?: unknown; unchanged?: unknown } | undefined;
+    const cost = costOf(answer);
+    out.cost += cost;
+    const set: Record<string, number | string[]> = spent(index, cost);
+    const page = pages.get(a.name);
+    const docs = typeof answer?.docs === "string" ? answer.docs.trim() : "";
+    if (!page || !stamp.has(a.name)) out.failed.push({ name: a.name, why: "it is no longer one of the repository's features" });
+    else if (answer?.unchanged === true || (docs && docs === text(page.properties["docs"]))) out.unchanged.push(a.name);
+    else if (!docs) out.failed.push({ name: a.name, why: "the call did not answer" });
+    else if (textOf(page) !== stamp.get(a.name)) out.edited.push(a.name);
+    else {
+      await graph(ctx, "edit-node", { ref_id: page.ref_id, ...textChange(page, { docs }) });
+      const now = (await concepts(ctx, [a.name])).get(a.name);
+      if (now) stamp.set(a.name, textOf(now));
+      set["feature_text"] = [...stamp].map(([name, hash]) => `${name}@${hash}`);
+      out.written.push(a.name);
+    }
+    if (!Object.keys(set).length) continue;
+    await record(ctx, cfg.url, index, set, []);
+    index = (await indexes(ctx)).get(cfg.url);
+  }
+  out.cost = round(out.cost);
+  return out;
+}
+
+// ── links ─────────────────────────────────────────────────────────────────
+
+/** The write-up names the file: its path, its name, or the path from any folder down (stakgraph's `isFileInDocumentation`). */
+export function namedIn(path: string, docs: string): boolean {
+  if (!docs) return false;
+  const lower = docs.toLowerCase();
+  const parts = path.split("/");
+  return parts.some((_, i) => lower.includes(parts.slice(i).join("/").toLowerCase()));
+}
+
+/**
+ * Each file's importance to a feature, from 0 to 1, as stakgraph's
+ * `linkConceptsToFiles` weighs it: the share of the feature's changes that
+ * touched the file, × 0.49, or 0.5 + share × 0.5 when its write-up names the
+ * file. The files its first list named are 1.
+ */
+export function importances(o: { docs: string; history: string[][]; listed?: Iterable<string> }): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const files of o.history) for (const path of new Set(files)) counts.set(path, (counts.get(path) ?? 0) + 1);
+  const out = new Map<string, number>();
+  for (const [path, n] of counts) {
+    const share = n / o.history.length;
+    out.set(path, round(namedIn(path, o.docs) ? 0.5 + share * 0.5 : share * 0.49));
+  }
+  for (const path of o.listed ?? []) out.set(path, 1);
+  return out;
+}
+
+export interface Linked {
+  /** The repository's features, all of them linked. */
+  features: number;
+  /** Links written from a feature to a file, weighed again, and taken out. */
+  linked: number;
+  weighed: number;
+  unlinked: number;
+  /** Links written from a change to a file it changed. */
+  changes: number;
+  /** Features put under the repository's Concept again. */
+  placed: number;
+  /** Paths a feature or a change names that the index does not hold: passed by. */
+  missing: number;
+}
+
+const key = (e: { source: string; edge_type: string; target: string }) => `${e.source} ${e.edge_type} ${e.target}`;
+
+/**
+ * Put every link of a repository's features and changes to its files right,
+ * by repository and path: each feature's `MODIFIES { importance }` to each
+ * `CodeFile` its changes touched or its first list named, and each change's
+ * `MODIFIES` to each file it changed, so links lost to an index rebuilt from
+ * nothing are written again. A link that is missing is written; one no longer
+ * wanted is taken out; the importance of a feature in `touched` (its history
+ * or write-up changed) is weighed again. Each feature is under the
+ * repository's Concept. A path the index does not hold is passed by.
+ */
+export async function links(ctx: Ctx, cfg: { url: string; touched?: string[] }): Promise<Linked> {
+  const out: Linked = { features: 0, linked: 0, weighed: 0, unlinked: 0, changes: 0, placed: 0, missing: 0 };
+  const index = (await indexes(ctx)).get(cfg.url);
+  const features = await featuresOf(ctx, index);
+  const changes = await all(ctx, CHANGE, { repo: cfg.url });
+  out.features = features.length;
+  if (!features.length && !changes.length) return out;
+  const files = new Map((await all(ctx, FILE, { repo: cfg.url })).flatMap((n) => (text(n.properties["path"]) ? [[text(n.properties["path"])!, n.ref_id] as const] : [])));
+  const fileRefs = new Set(files.values());
+  const repository = conceptName(cfg.url);
+  const parent = (await concepts(ctx, [repository])).get(repository);
+  const edges = await edgesAmong(ctx, [...features.map((f) => f.ref_id), ...changes.map((c) => c.ref_id), ...(parent ? [parent.ref_id] : [])], [...fileRefs]);
+  const has = new Set(edges.map(key));
+  const byChange = new Map(changes.map((c) => [c.ref_id, c]));
+  const history = new Map<string, Found[]>();
+  const linkedFiles = new Map<string, string[]>();
+  for (const e of edges) {
+    if (e.edge_type === TOUCHES && byChange.has(e.source)) (history.get(e.target) ?? history.set(e.target, []).get(e.target)!).push(byChange.get(e.source)!);
+    if (e.edge_type === MODIFIES && fileRefs.has(e.target)) (linkedFiles.get(e.source) ?? linkedFiles.set(e.source, []).get(e.source)!).push(e.target);
+  }
+  const listed = firstLists(index?.featureFiles, features.map((f) => f.name));
+  const touched = new Set(cfg.touched ?? []);
+  const missing = new Set<string>();
+  const write: Triplet[] = [];
+  const weigh: Array<{ source_ref_id: string; target_ref_id: string; importance: number }> = [];
+  const unlink: Array<{ source_ref_id: string; target_ref_id: string }> = [];
+  for (const f of features) {
+    const wanted = new Map<string, number>();
+    for (const [path, importance] of importances({ docs: f.docs, history: (history.get(f.ref_id) ?? []).map((c) => strings(c.properties["files"])), listed: listed.get(f.name) })) {
+      if (files.has(path)) wanted.set(files.get(path)!, importance);
+      else missing.add(path);
+    }
+    for (const [file, importance] of wanted) {
+      // A Concept is strut's type, so no package may carry a rule from it: the first link writes it.
+      if (!has.has(key({ source: f.ref_id, edge_type: MODIFIES, target: file }))) write.push({ source_ref_id: f.ref_id, target_ref_id: file, edge_type: MODIFIES, edge_data: { importance }, create_schema_if_missing: true });
+      else if (touched.has(f.name)) weigh.push({ source_ref_id: f.ref_id, target_ref_id: file, importance });
+    }
+    for (const file of linkedFiles.get(f.ref_id) ?? []) if (!wanted.has(file)) unlink.push({ source_ref_id: f.ref_id, target_ref_id: file });
+    if (parent && !has.has(key({ source: parent.ref_id, edge_type: PARENT_OF, target: f.ref_id }))) {
+      write.push({ source_ref_id: parent.ref_id, target_ref_id: f.ref_id, edge_type: PARENT_OF });
+      out.placed++;
+    }
+  }
+  out.linked = write.length - out.placed;
+  for (const c of changes) {
+    for (const path of new Set(strings(c.properties["files"]))) {
+      const file = files.get(path);
+      if (!file) missing.add(path);
+      else if (!has.has(key({ source: c.ref_id, edge_type: MODIFIES, target: file }))) {
+        write.push({ source_ref_id: c.ref_id, target_ref_id: file, edge_type: MODIFIES });
+        out.changes++;
+      }
+    }
+  }
+  await link(ctx, write);
+  for (const w of weigh) await graph(ctx, "edit-edge", { source_ref_id: w.source_ref_id, edge_type: MODIFIES, target_ref_id: w.target_ref_id, edge_data: { importance: w.importance } });
+  for (const u of unlink) await graph(ctx, "delete-edge", { ...u, edge_type: MODIFIES });
+  out.weighed = weigh.length;
+  out.unlinked = unlink.length;
+  out.missing = missing.size;
+  return out;
+}
+
+// ── a repository that leaves ──────────────────────────────────────────────
+
+/**
+ * The features and changes of a repository that left the box go with it,
+ * except a feature someone edited: theirs stays. Read before its `CodeIndex`
+ * is deleted, which holds the list. Nothing for one still on the box (its
+ * index turned off): its features, changes and what the sweep keeps stay.
+ */
+export async function forgetFeatures(ctx: Ctx, url: string): Promise<{ features: string[]; kept: string[]; changes: number }> {
+  const out = { features: [] as string[], kept: [] as string[], changes: 0 };
+  if ((await repositories(ctx)).some((r) => r.url === url)) return out;
+  const reason = "its repository left the box";
+  for (const f of await featuresOf(ctx, (await indexes(ctx)).get(url))) {
+    if (!f.ours) {
+      out.kept.push(f.name);
+      continue;
+    }
+    await graph(ctx, "delete-node", { ref_id: f.ref_id, reason });
+    out.features.push(f.name);
+  }
+  for (const c of await all(ctx, CHANGE, { repo: url })) {
+    await graph(ctx, "delete-node", { ref_id: c.ref_id, reason });
+    out.changes++;
+  }
+  return out;
 }

@@ -40,7 +40,16 @@ switch is on and whose code moved:
    belongs to, which new feature it starts, and whose description it
    changes, as `Sorting Changes` says. Upkeep (a version bump, a chore,
    dependabot, docs, a typo, CI) is recorded with no call.
+3. **Then the write-ups and links.** Each feature a change touched gets its
+   write-up written again from its history, as `Feature Docs` says, or
+   kept when the model says it still holds. Then every link of the
+   repository's features and changes to its files is put right: a file's
+   importance is the share of the feature's changes that touched it,
+   higher when its write-up names the file, and 1 for the files the first
+   list named.
 
 A feature someone edited is never rewritten: its history still grows. A
-switch turned off stops the updates and leaves the Concepts as they are.
+switch turned off stops the updates and leaves the Concepts as they are. A
+repository that leaves the box takes its features and changes with it,
+except a feature someone edited.
 What it has cost is on the repository's `CodeIndex`, `features_spent`.

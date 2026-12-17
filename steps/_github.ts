@@ -118,8 +118,10 @@ export const byTime = (a: Change, b: Change) => Date.parse(a.at) - Date.parse(b.
  * past it can have merged since: merging updates a pull request), so a busy
  * repository costs a page or two. Commits on the default branch since then
  * are read too, and kept when they belong to no merged pull request: the
- * merge commits of the pull requests just read are known as theirs, and
- * any other is asked about. Oldest first.
+ * merge commits of the pull requests just read are known as theirs, a
+ * commit merged in from a branch comes with the merge that brought it (only
+ * the branch's own first-parent line is read), and any other is asked
+ * about. Oldest first.
  */
 export async function changesSince(gh: GitHub, since: string, read: string[]): Promise<Change[]> {
   const from = Date.parse(since);
@@ -138,15 +140,30 @@ export async function changesSince(gh: GitHub, since: string, read: string[]): P
     const id = `#${pr.number}`;
     if (isNew(at, id)) out.push({ kind: "pull_request", id, number: pr.number, title: String(pr.title ?? ""), url: String(pr.html_url ?? ""), at });
   }
-  for (const c of await pages(gh, "/commits", { since: iso(since) })) {
+  const commits = await pages(gh, "/commits", { since: iso(since) });
+  const line = firstParents(commits);
+  for (const c of commits) {
     if (!c?.sha || !c.commit) continue;
     const at = iso(c.commit.committer?.date ?? c.commit.author?.date ?? since);
-    if (!isNew(at, c.sha) || merges.has(c.sha)) continue;
+    if (!isNew(at, c.sha) || merges.has(c.sha) || (line && !line.has(c.sha))) continue;
     const pulls = await gh.get(`/commits/${c.sha}/pulls`);
     if (Array.isArray(pulls) && pulls.some((p) => p?.merged_at)) continue;
     out.push({ kind: "commit", id: c.sha, sha: c.sha, title: String(c.commit.message ?? "").split("\n")[0]!.trim(), url: String(c.html_url ?? ""), at });
   }
   return out.sort(byTime);
+}
+
+/**
+ * The commits of a listing (newest first, from the head) on the branch's own
+ * line: the head, its first parent, and so on. Undefined when the listing
+ * does not say each commit's parents.
+ */
+export function firstParents(commits: any[]): Set<string> | undefined {
+  if (!commits.length || !commits.every((c) => Array.isArray(c?.parents))) return undefined;
+  const bySha = new Map(commits.map((c) => [c.sha, c]));
+  const out = new Set<string>();
+  for (let c = commits[0]; c && !out.has(c.sha); c = bySha.get(c.parents[0]?.sha)) out.add(c.sha);
+  return out;
 }
 
 // ── one change as text ────────────────────────────────────────────────────
@@ -240,12 +257,14 @@ export async function changeText(gh: GitHub, change: Change): Promise<{ text: st
       return { text: commitText(c), files: (Array.isArray(c?.files) ? c.files : []).map((f: any) => String(f.filename)) };
     }
     const n = change.number;
-    const [pr, files, reviews, reviewComments, comments, commits] = await Promise.all([
-      gh.get(`/pulls/${n}`),
+    const pr = await gh.get(`/pulls/${n}`);
+    // What the pull request says it has none of is not asked for.
+    const none = (count: unknown) => count === 0;
+    const [files, reviews, reviewComments, comments, commits] = await Promise.all([
       pages(gh, `/pulls/${n}/files`, {}),
       gh.get(`/pulls/${n}/reviews`, { per_page: 100 }),
-      gh.get(`/pulls/${n}/comments`, { per_page: 100 }),
-      gh.get(`/issues/${n}/comments`, { per_page: 100 }),
+      none(pr?.review_comments) ? [] : gh.get(`/pulls/${n}/comments`, { per_page: 100 }),
+      none(pr?.comments) ? [] : gh.get(`/issues/${n}/comments`, { per_page: 100 }),
       gh.get(`/pulls/${n}/commits`, { per_page: 100 }),
     ]);
     const list = (v: unknown) => (Array.isArray(v) ? v : []);
