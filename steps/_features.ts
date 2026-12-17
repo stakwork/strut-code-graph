@@ -4,10 +4,13 @@
  * Ported from stakgraph's `mcp/src/lab/concepts` sweep (bootstrap, then the
  * chronological sweep, one change at a time).
  *
- * Once, a first list: one model call over what the index knows of the
- * repository (its Concept, its files and their descriptions, its endpoints
- * and pages) names its features and the main files of each. That sets where
- * the sweep starts reading, `lookback_days` back. From then on each merged
+ * Once, a first list: an agent explores a checkout of the repository,
+ * starting from what the index knows of it (its Concept, its files and their
+ * descriptions, its endpoints and pages), and names its features and the
+ * main files of each. That sets where the sweep starts reading,
+ * `lookback_days` back. A person may choose, for that first pass, how far
+ * back (`lookback_days`) and how many features to aim for
+ * (`feature_detail`). From then on each merged
  * pull request and each commit made straight to the default branch is read
  * from GitHub, oldest first, one at a time, and one call says which
  * features it belongs to, which it starts, and which it changes the
@@ -18,9 +21,9 @@
  * `CodeFile`, weighted by `importance`, as stakgraph's `linkConceptsToFiles`
  * weighs it.
  *
- * The model is called only from strut's `llm` step, in the workflows: this
- * package's steps stand either side of it, one building the prompt and one
- * reading the answer. What the model is told is in Concepts (`Finding
+ * The model is called only from strut's steps, in the workflows (`agent` for
+ * the first list, `llm` for the rest): this package's steps stand either
+ * side of each, one building the prompt and one reading the answer. What the model is told is in Concepts (`Finding
  * Features`, `Sorting Changes`, `Feature Docs`), read by the workflows and
  * handed in.
  *
@@ -57,8 +60,8 @@ export const MAX_CHANGES = 50;
 export const SKIP = ["^bump", "^chore:", "dependabot", "^docs:", "typo", "^ci:"];
 /** How many themes are kept: the last ones. */
 export const MAX_THEMES = 100;
-/** The most of the index one first list hands the model, in characters. */
-const MAX_LIST_CHARS = 400_000;
+/** The most of what the index knows a first list's prompt hands the agent, in characters: a start, since it has the checkout. */
+const MAX_HINT_CHARS = 40_000;
 
 // ── names, sizes and stamps ───────────────────────────────────────────────
 
@@ -73,11 +76,24 @@ export function featureName(name: string, repository: string): string {
 /** The name as the model sees it, without the repository. */
 export const bareName = (name: string, repository: string) => (name.endsWith(` (${repository})`) ? name.slice(0, -(repository.length + 3)) : name);
 
-/** How many features to aim for, by how many files the index holds (stakgraph's `classifyRepo`). */
-export function sizeOf(files: number): { size: string; min: number; max: number } {
-  if (files <= 30) return { size: "small", min: 2, max: 5 };
-  if (files <= 200) return { size: "medium", min: 4, max: 10 };
-  return { size: "large", min: 6, max: 15 };
+/** How many features a first list aims for, fewest first: stakgraph's three, with one more either side. */
+const AIMS = [
+  { min: 1, max: 3 },
+  { min: 2, max: 5 },
+  { min: 4, max: 10 },
+  { min: 6, max: 15 },
+  { min: 10, max: 25 },
+];
+
+/** A person's choice of how detailed a first list is: fewer or more features than the repository's size alone gives. */
+export const DETAILS = ["fewer", "more"] as const;
+export type Detail = (typeof DETAILS)[number];
+
+/** How many features to aim for, by how many files the index holds (stakgraph's `classifyRepo`), one step fewer or more when a person chose so. */
+export function sizeOf(files: number, detail?: string): { size: string; min: number; max: number } {
+  const size = files <= 30 ? "small" : files <= 200 ? "medium" : "large";
+  const step = detail === "fewer" ? -1 : detail === "more" ? 1 : 0;
+  return { size, ...AIMS[{ small: 1, medium: 2, large: 3 }[size] + step]! };
 }
 
 /** `feature_text`'s entries, `<name>@<hash>`, as each feature's hash by name. */
@@ -286,9 +302,9 @@ export async function due(ctx: Ctx, url?: string): Promise<Due> {
 
 // ── the first list ────────────────────────────────────────────────────────
 
-/** What the model is told when the Concept that says how is not there to read. */
+/** What the agent is told when the Concept that says how is not there to read. */
 const LIST_FALLBACK =
-  "Name this repository's features: the distinct things people can do with it, broad rather than granular. For each, `name` (what it does for people, no technology names), `description` (one or two sentences), `docs` (short markdown: an overview, its core files, its main parts) and `files` (its core source files, as listed).";
+  "Explore the repository in your working directory and name its features: the distinct things people can do with it, broad rather than granular. For each, `name` (what it does for people, no technology names), `description` (one or two sentences), `docs` (short markdown: an overview, its core files, its main parts) and `files` (its core source files, relative to the repository's root).";
 
 interface Listed {
   path: string;
@@ -297,37 +313,63 @@ interface Listed {
   description?: string;
 }
 
-/** The whole prompt of a first list, or undefined when the index is too large for one call even without descriptions. */
-export function listPromptFor(o: { instructions: string; repository: string; url: string; concept: { description?: string; docs?: string }; files: Listed[]; endpoints: Listed[]; pages: Listed[] }): string | undefined {
-  const { size, min, max } = sizeOf(o.files.length);
+/**
+ * The prompt of a first list's agent: the repository, how many features to
+ * aim for, its Concept, and what its index knows as a start: its files with
+ * their descriptions, its endpoints and its pages, or their paths alone when
+ * that is too long, or as many as fit, saying how many more the checkout
+ * holds.
+ */
+export function listPromptFor(o: { repository: string; url: string; detail?: string; concept: { description?: string; docs?: string }; files: Listed[]; endpoints: Listed[]; pages: Listed[] }): string {
+  const { size, min, max } = sizeOf(o.files.length, o.detail);
   const byPath = (a: Listed, b: Listed) => a.path.localeCompare(b.path) || (a.name ?? "").localeCompare(b.name ?? "");
   const entry = (x: Listed, described: boolean) =>
     `${[x.verb, x.name].filter(Boolean).join(" ")}${x.name ? ` (${x.path})` : x.path}${described && x.description ? ` — ${x.description}` : ""}`;
-  const build = (described: boolean) =>
-    [
-      o.instructions.trim() || LIST_FALLBACK,
-      "",
-      `Repository: ${o.repository} (${o.url})`,
-      `It is a ${size} repository: ${o.files.length} files in its index. Aim for ${min} to ${max} features.`,
-      "",
-      "Its Concept:",
-      "<concept>",
-      [o.concept.description, o.concept.docs].filter(Boolean).join("\n\n") || "(none)",
-      "</concept>",
-      "",
-      described ? "Its files, each with what it does where the index says:" : "Its files (there are too many to give what each does here):",
-      "<files>",
-      ...[...o.files].sort(byPath).map((f) => entry(f, described)),
-      "</files>",
-      ...(o.endpoints.length ? ["", "Its endpoints:", "<endpoints>", ...[...o.endpoints].sort(byPath).map((e) => entry(e, described)), "</endpoints>"] : []),
-      ...(o.pages.length ? ["", "Its pages:", "<pages>", ...[...o.pages].sort(byPath).map((p) => entry(p, described)), "</pages>"] : []),
-      "",
-      "List the repository's features: for each, `name`, `description`, `docs` and `files`, each file's path exactly as listed above.",
-    ].join("\n");
-  const whole = build(true);
-  if (whole.length <= MAX_LIST_CHARS) return whole;
-  const bare = build(false);
-  return bare.length <= MAX_LIST_CHARS ? bare : undefined;
+  const head = [
+    `Repository: ${o.repository} (${o.url})`,
+    "Your working directory is a checkout of it, at the head of its default branch.",
+    `It is a ${size} repository: ${o.files.length} files in its code index. Aim for ${min} to ${max} features${o.detail ? ` (${o.detail} than its size alone would give, as a person chose)` : ""}.`,
+    "",
+    "Its Concept:",
+    "<concept>",
+    [o.concept.description, o.concept.docs].filter(Boolean).join("\n\n") || "(none)",
+    "</concept>",
+    "",
+    "What its code index knows, as a start: the checkout holds all of it.",
+  ];
+  const tail = ["", "List the repository's features: for each, `name`, `description`, `docs` and `files`, each file's path relative to the repository's root."];
+  const sections = (described: boolean) =>
+    (
+      [
+        ["files", described ? "Its files, each with what it does where the index says:" : "Its files:", o.files],
+        ["endpoints", "Its endpoints:", o.endpoints],
+        ["pages", "Its pages:", o.pages],
+      ] as const
+    )
+      .filter(([, , items]) => items.length)
+      .map(([tag, title, items]) => ({ tag, title, lines: [...items].sort(byPath).map((x) => entry(x, described)) }));
+  const render = (secs: Array<{ tag: string; title: string; lines: string[] }>, room = Infinity) => {
+    const out: string[] = [];
+    let left = room;
+    for (const sec of secs) {
+      // Its own lines first: the title, the tags, and the count of what it leaves out.
+      left -= sec.title.length + 2 * sec.tag.length + 60;
+      const kept: string[] = [];
+      for (const l of sec.lines) {
+        if (left < l.length + 1) break;
+        kept.push(l);
+        left -= l.length + 1;
+      }
+      const more = sec.lines.length - kept.length;
+      out.push("", sec.title, `<${sec.tag}>`, ...kept, ...(more ? [`(and ${more} more: the checkout holds them)`] : []), `</${sec.tag}>`);
+    }
+    return out;
+  };
+  const room = MAX_HINT_CHARS - [...head, ...tail].join("\n").length - 2;
+  const fits = (lines: string[]) => lines.join("\n").length <= room;
+  const described = render(sections(true));
+  const bare = fits(described) ? described : render(sections(false));
+  return [...head, ...(fits(bare) ? bare : render(sections(false), room)), ...tail].join("\n");
 }
 
 /** One first list a call makes. */
@@ -338,6 +380,8 @@ export interface ListAsked {
 
 export interface ListPrepared {
   url?: string;
+  /** What the first list's agent is told: the Concept's words. */
+  system: string;
   /** The first list's prompt, or none. */
   prompts: string[];
   /** Which repository it lists, beside it. */
@@ -354,9 +398,10 @@ export interface ListPrepared {
  * the sweep.
  */
 export async function listPrompt(ctx: Ctx, cfg: { url?: string; instructions?: string }): Promise<ListPrepared> {
+  const system = cfg.instructions?.trim() || LIST_FALLBACK;
   const d = await due(ctx, cfg.url);
-  if (!d.url) return { prompts: [], sweep: [], ...(d.why ? { why: d.why } : {}) };
-  if (d.index?.swept) return { url: d.url, prompts: [], sweep: [d.url] };
+  if (!d.url) return { system, prompts: [], sweep: [], ...(d.why ? { why: d.why } : {}) };
+  if (d.index?.swept) return { url: d.url, system, prompts: [], sweep: [d.url] };
   const repository = conceptName(d.url);
   const page = (await concepts(ctx, [repository])).get(repository);
   const listed = (n: Found): Listed => ({
@@ -366,16 +411,15 @@ export async function listPrompt(ctx: Ctx, cfg: { url?: string; instructions?: s
   const named = (n: Found): Listed => ({ ...listed(n), name: text(n.properties["name"]) ?? "", ...(text(n.properties["verb"]) ? { verb: text(n.properties["verb"]) } : {}) });
   const [files, endpoints, pages] = await Promise.all([all(ctx, FILE, { repo: d.url }), all(ctx, ENDPOINT, { repo: d.url }), all(ctx, PAGE, { repo: d.url })]);
   const prompt = listPromptFor({
-    instructions: cfg.instructions ?? "",
     repository,
     url: d.url,
+    ...(d.index?.featureDetail ? { detail: d.index.featureDetail } : {}),
     concept: { description: text(page?.properties["description"]), docs: text(page?.properties["docs"]) },
     files: files.map(listed),
     endpoints: endpoints.map(named),
     pages: pages.map(named),
   });
-  if (!prompt) return { url: d.url, prompts: [], sweep: [], why: `its index is too large to list in one call: ${files.length} files` };
-  return { url: d.url, prompts: [prompt], asked: { url: d.url, ...(d.head ? { head: d.head } : {}) }, sweep: [] };
+  return { url: d.url, system, prompts: [prompt], asked: { url: d.url, ...(d.head ? { head: d.head } : {}) }, sweep: [] };
 }
 
 export interface Seeded {
@@ -397,15 +441,17 @@ export interface Seeded {
  * a Concept for each feature under the repository's Concept, linked to the
  * `CodeFile` nodes it named (by repository and path, `MODIFIES` with
  * `importance` 1; a path not in the index is passed by, and the rest are kept
- * in `feature_files` for `links`), and the checkpoint `lookback_days` back. A call that did not answer lists
+ * in `feature_files` for `links`), and the checkpoint `lookback_days` back:
+ * the repository's own, when a person chose one, else the workflow's. The
+ * answer is the agent's (`{ object, cost }`) or the object itself. A call that did not answer lists
  * nothing and waits for the repository's head to move, so a call that
  * keeps failing does not keep spending.
  */
 export async function seed(ctx: Ctx, cfg: { asked?: ListAsked; answer?: unknown; sweep?: string[]; lookback_days?: number }): Promise<Seeded> {
   const out: Seeded = { sweep: [...(cfg.sweep ?? [])], listed: [], taken: [], linked: 0, failed: [], cost: 0 };
   for (const a of cfg.asked ? [cfg.asked] : []) {
-    const answer = cfg.answer as { features?: unknown } | undefined;
-    const cost = costOf(answer);
+    const cost = costOf(cfg.answer);
+    const answer = ((cfg.answer as { object?: unknown } | undefined)?.object ?? cfg.answer) as { features?: unknown } | undefined;
     out.cost += cost;
     const index = (await indexes(ctx)).get(a.url);
     const repository = conceptName(a.url);
@@ -437,7 +483,7 @@ export async function seed(ctx: Ctx, cfg: { asked?: ListAsked; answer?: unknown;
     const at = await filesAt(ctx, a.url, [...named.values()].flatMap((s) => [...s]));
     const feature_files = [...named].flatMap(([name, paths]) => [...paths].filter((p) => at.has(p)).map((p) => `${name}@${p}`));
     const feature_text = await stampsNow(ctx, new Map(), [], out.listed.filter((n) => refs.has(n)));
-    const from = new Date(Date.now() - (cfg.lookback_days ?? LOOKBACK_DAYS) * 86_400_000).toISOString();
+    const from = new Date(Date.now() - (index?.lookbackDays ?? cfg.lookback_days ?? LOOKBACK_DAYS) * 86_400_000).toISOString();
     const unset = [...(index?.sweptIds ? ["swept_ids"] : []), ...(index?.sweptHead ? ["swept_head"] : [])];
     await record(ctx, a.url, index, { swept: from, ...(feature_text.length ? { feature_text } : {}), ...(feature_files.length ? { feature_files } : {}), ...spent(index, cost) }, unset);
     out.linked += (await links(ctx, { url: a.url })).linked;

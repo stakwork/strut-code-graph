@@ -73,6 +73,11 @@ attributes:
   # feature's link to them keeps importance 1, and is written again when the
   # index is rebuilt.
   feature_files: ?list
+  # A person's choices for its first list of features, read only then: how
+  # many days back it reads (unset: the workflow's 10), and how detailed it
+  # is, `fewer` or `more` features than its size gives (unset: by its size).
+  lookback_days: ?int
+  feature_detail: ?string
 key_spec: repo
 index: [repo]
 title_key: repo

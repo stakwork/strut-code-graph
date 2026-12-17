@@ -243,6 +243,9 @@ export interface Index {
   featureText?: string[];
   /** The files the first list named for each feature, `<name>@<path>`. */
   featureFiles?: string[];
+  /** A person's choices for the first list: how many days back it reads, and how detailed it is (`fewer` or `more` features). */
+  lookbackDays?: number;
+  featureDetail?: string;
 }
 
 const strings = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined);
@@ -280,6 +283,8 @@ const toIndex = (n: Found): Index => {
     featuresSpent: num(p["features_spent"]),
     featureText: strings(p["feature_text"]),
     featureFiles: strings(p["feature_files"]),
+    lookbackDays: num(p["lookback_days"]),
+    featureDetail: text(p["feature_detail"]),
   };
   return { ref_id: n.ref_id, repo: text(p["repo"]) ?? "", ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) };
 };
@@ -876,6 +881,9 @@ export interface Status {
   changes_left?: number;
   /** What its features have cost, in dollars. */
   features_spent?: number;
+  /** A person's choices for its first list: how many days back it reads, and fewer or more features than its size gives. */
+  lookback_days?: number;
+  feature_detail?: string;
 }
 
 export const statusOf = (url: string, i: Index | undefined): Status => {
@@ -896,6 +904,8 @@ export const statusOf = (url: string, i: Index | undefined): Status => {
     featureFiles: _files,
     changesLeft,
     featuresSpent,
+    lookbackDays,
+    featureDetail,
     ...rest
   } = i ?? ({ ref_id: "", repo: url } as Index);
   return {
@@ -909,6 +919,8 @@ export const statusOf = (url: string, i: Index | undefined): Status => {
     ...(rest.swept ? { feature_count: featureText?.length ?? 0 } : {}),
     ...(changesLeft ? { changes_left: changesLeft } : {}),
     ...(featuresSpent ? { features_spent: featuresSpent } : {}),
+    ...(lookbackDays !== undefined ? { lookback_days: lookbackDays } : {}),
+    ...(featureDetail ? { feature_detail: featureDetail } : {}),
   };
 };
 
@@ -937,9 +949,16 @@ export async function withFiles(ctx: Ctx, s: Status): Promise<Status> {
  * by the scheduled `features`, both of which spend on a model. Features
  * need the index, and turn the Concept on with them: they sit under it.
  * Turned on, the next `features` run sweeps the repository, whether or not
- * its head moved; turned off, its features stay as they are.
+ * its head moved; turned off, its features stay as they are. How far back
+ * its first list reads (`lookback_days`) and how detailed it is
+ * (`feature_detail`: `fewer` or `more` features than its size gives) are a
+ * person's too, read only when its features are first listed; `null` puts
+ * one back to the default.
  */
-export async function settings(ctx: Ctx, cfg: { repository: string; document?: boolean; index?: boolean; describe?: boolean; features?: boolean }): Promise<Status> {
+export async function settings(
+  ctx: Ctx,
+  cfg: { repository: string; document?: boolean; index?: boolean; describe?: boolean; features?: boolean; lookback_days?: number | null; feature_detail?: string | null },
+): Promise<Status> {
   const url = cfg.repository;
   if (!(await repositories(ctx)).some((r) => r.url === url)) throw new Error(`${url} is not one of the box's repositories`);
   const index = (await indexes(ctx)).get(url);
@@ -950,8 +969,17 @@ export async function settings(ctx: Ctx, cfg: { repository: string; document?: b
   const features = indexing ? cfg.features ?? index?.features === true : false;
   // Features sit under the repository's Concept: turning them on turns it on.
   const document = cfg.features ? true : cfg.document ?? index?.document === true;
-  const set: Record<string, boolean> = {};
+  const set: Record<string, boolean | number | string> = {};
   const unset: string[] = [];
+  for (const [field, now, was] of [
+    ["lookback_days", cfg.lookback_days, index?.lookbackDays],
+    ["feature_detail", cfg.feature_detail, index?.featureDetail],
+  ] as const) {
+    if (now === undefined || now === was) continue;
+    if (now === null) {
+      if (was !== undefined) unset.push(field);
+    } else set[field] = now;
+  }
   for (const [field, now, was] of [
     ["document", document, index?.document === true],
     ["indexing", indexing, index?.indexing === true],

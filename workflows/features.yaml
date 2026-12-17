@@ -5,10 +5,13 @@ input:
     required: false
     description: The repository's url. None, as its schedule runs it, takes the next repo whose features are on and due
 params:
-  # The model that lists the features: any name strut's llm step takes.
+  # The model that lists the features: any name strut's agent step takes.
   model: sonnet
-  # How far back the first sweep of a repository reads, in days.
+  # How far back the first sweep of a repository reads, in days, when the
+  # repository has no `lookback_days` of its own.
   lookback_days: 10
+  # The most tool turns the first list's agent takes before it must answer.
+  max_steps: 100
 steps:
   # How a first list is made: a Concept, so it is changed with no release.
   - id: page
@@ -22,19 +25,45 @@ steps:
     config:
       url: "{{ input.url }}"
       instructions: "{{ page.text }}"
-  # One call, only for a repository with no features listed yet. A call
-  # that fails twice is logged: the repository waits for its head to move.
+  # Only for a repository with no features listed yet: an agent explores a
+  # checkout of it. A checkout or an agent that fails twice is logged: the
+  # repository waits for its head to move.
   - id: listing
     type: if
     config:
       cond: "{{ list.prompts.length > 0 }}"
-  - id: ask
-    type: llm
+  - id: checkout
+    type: git/checkout
     depends: listing
     when: true
     config:
+      repo: "{{ list.asked.url }}"
+    options:
+      retry: { max: 1, delayMs: 2000 }
+      onError:
+        id: checkout_failed
+        type: log
+        config:
+          level: warn
+          message: "A feature list's checkout failed: {{ $error.message }}"
+  - id: checked
+    type: if
+    config:
+      cond: "{{ checkout?.path !== undefined }}"
+  - id: ask
+    type: agent
+    depends: checked
+    when: true
+    config:
+      cwd: "{{ checkout.path }}"
+      system: "{{ list.system }}"
       prompt: "{{ list.prompts[0] }}"
       model: "{{ params.model }}"
+      maxSteps: "{{ params.max_steps }}"
+      # Reading the code is all it does.
+      toolFilter: [repo_overview, file_summary, fulltext_search, bash, str_replace_based_edit_tool]
+      mcp: false
+      attachments: false
       schema:
         type: object
         properties:
@@ -60,7 +89,7 @@ steps:
         type: log
         config:
           level: warn
-          message: "A feature list's call failed: {{ $error.message }}"
+          message: "A feature list's agent failed: {{ $error.message }}"
   - id: seed
     type: seed
     depends: [list, ask]

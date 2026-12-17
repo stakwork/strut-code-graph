@@ -25,4 +25,6 @@ export const status = z.object({
   swept: z.string().optional().describe("The time of the newest change its features were sorted from"),
   changes_left: z.number().optional().describe("Changes found and not read yet: the next run reads them first"),
   features_spent: z.number().optional().describe("What mapping its features has cost so far, in dollars"),
+  lookback_days: z.number().optional().describe("How many days back its first list of features reads, as a person chose: unset is the workflow's default (10). Read only when its features are first listed"),
+  feature_detail: z.enum(["fewer", "more"]).optional().describe("How detailed its first list of features is, as a person chose: fewer or more features than its size gives. Unset aims by its size alone. Read only when its features are first listed"),
 });

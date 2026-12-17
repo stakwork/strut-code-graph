@@ -608,6 +608,11 @@ describe("what the features sweep reads and writes", () => {
     assert.deepEqual(sizeOf(31), { size: "medium", min: 4, max: 10 });
     assert.deepEqual(sizeOf(200), { size: "medium", min: 4, max: 10 });
     assert.deepEqual(sizeOf(201), { size: "large", min: 6, max: 15 });
+    // A person's choice moves it one step either way.
+    assert.deepEqual(sizeOf(30, "fewer"), { size: "small", min: 1, max: 3 });
+    assert.deepEqual(sizeOf(30, "more"), { size: "small", min: 4, max: 10 });
+    assert.deepEqual(sizeOf(201, "fewer"), { size: "large", min: 4, max: 10 });
+    assert.deepEqual(sizeOf(201, "more"), { size: "large", min: 10, max: 25 });
   });
 
   it("gives each feature a short id the model answers with, one each", () => {
@@ -636,31 +641,35 @@ describe("what the features sweep reads and writes", () => {
     assert.deepEqual([...stamps(undefined)], []);
   });
 
-  it("asks for a first list from the page's words, the repository's Concept and what its index knows", () => {
+  it("hands the first list's agent the repository's Concept and what its index knows, as a start", () => {
     const prompt = listPromptFor({
-      instructions: "  Name its features.  ",
       repository: "acme/shop",
       url: "https://github.com/acme/shop",
       concept: { description: "A small shop", docs: "Sells things." },
       files: [{ path: "src/z.ts" }, { path: "src/cart.ts", description: "Holds the cart" }],
       endpoints: [{ path: "src/api.ts", name: "/cart", verb: "GET", description: "Reads the cart" }],
       pages: [],
-    })!;
-    assert.ok(prompt.startsWith("Name its features.\n"));
-    assert.match(prompt, /^Repository: acme\/shop \(https:\/\/github\.com\/acme\/shop\)$/m);
-    assert.match(prompt, /^It is a small repository: 2 files in its index\. Aim for 2 to 5 features\.$/m);
+    });
+    assert.match(prompt, /^Repository: acme\/shop \(https:\/\/github\.com\/acme\/shop\)\nYour working directory is a checkout of it/);
+    assert.match(prompt, /^It is a small repository: 2 files in its code index\. Aim for 2 to 5 features\.$/m);
     assert.match(prompt, /<concept>\nA small shop\n\nSells things\.\n<\/concept>/);
     assert.match(prompt, /<files>\nsrc\/cart\.ts — Holds the cart\nsrc\/z\.ts\n<\/files>/, "by path, each with its description");
     assert.match(prompt, /<endpoints>\nGET \/cart \(src\/api\.ts\) — Reads the cart\n<\/endpoints>/);
     assert.doesNotMatch(prompt, /<pages>/, "none, so not listed");
-    assert.match(prompt, /each file's path exactly as listed above\.$/);
-    // Too many to describe: paths alone, and it says so; far too many: no call at all.
-    const many = Array.from({ length: 3000 }, (_, i) => ({ path: `src/f${i}.ts`, description: "d".repeat(200) }));
-    const bare = listPromptFor({ instructions: "", repository: "a/b", url: "u", concept: {}, files: many, endpoints: [], pages: [] })!;
-    assert.match(bare, /Its files \(there are too many to give what each does here\):/);
+    assert.match(prompt, /each file's path relative to the repository's root\.$/);
+    assert.match(listPromptFor({ repository: "a/b", url: "u", detail: "more", concept: {}, files: [{ path: "a.ts" }], endpoints: [], pages: [] }), /Aim for 4 to 10 features \(more than its size alone would give, as a person chose\)\./);
+    // Too many to describe: paths alone; still too many: as many as fit, and how many more the checkout holds.
+    const many = Array.from({ length: 600 }, (_, i) => ({ path: `src/f${i}.ts`, description: "d".repeat(200) }));
+    const bare = listPromptFor({ repository: "a/b", url: "u", concept: {}, files: many, endpoints: [], pages: [] });
+    assert.match(bare, /\nIts files:\n<files>\nsrc\/f0\.ts\n/);
     assert.doesNotMatch(bare, /ddddd/);
     assert.match(bare, /Aim for 6 to 15 features/);
-    assert.equal(listPromptFor({ instructions: "", repository: "a/b", url: "u", concept: {}, files: Array.from({ length: 40_000 }, (_, i) => ({ path: `src/a/long/path/${i}.ts` })), endpoints: [], pages: [] }), undefined);
+    const huge = listPromptFor({ repository: "a/b", url: "u", concept: {}, files: Array.from({ length: 40_000 }, (_, i) => ({ path: `src/a/long/path/${String(i).padStart(5, "0")}.ts` })), endpoints: [], pages: [] });
+    assert.ok(huge.length <= 40_000, `${huge.length} characters`);
+    const shown = (huge.match(/^src\/a\/long\/path\/\d+\.ts$/gm) ?? []).length;
+    assert.ok(shown > 1000, `${shown} shown`);
+    assert.match(huge, new RegExp(`^\\(and ${40_000 - shown} more: the checkout holds them\\)$`, "m"));
+    assert.match(huge, /relative to the repository's root\.$/, "and still the task, last");
   });
 
   it("asks about a change with the features by id and how many changes each has, and the newest themes first", () => {
@@ -928,6 +937,9 @@ export function run(n: number): number {
 
 /** What the stand-in model answers for a prompt it is handed: each block of tests adds its own, which says undefined for a prompt that is not its. */
 const answerers: Array<(text: string) => unknown> = [];
+/** An answer an agent gives: its `final_answer` tool called with it. */
+const FINAL = Symbol("final answer");
+const finalAnswer = (answer: unknown) => ({ [FINAL]: answer });
 let standing = false;
 
 /**
@@ -948,7 +960,8 @@ async function standIn(): Promise<void> {
       (prompt: Array<{ role: string; content: unknown }>) => {
         const text = prompt.map((m) => (typeof m.content === "string" ? m.content : (m.content as Array<{ text?: string }>).map((part) => part.text ?? "").join(""))).join("\n");
         for (const answer of answerers) {
-          const out = answer(text);
+          const out = answer(text) as Record<symbol, unknown> | undefined;
+          if (out !== undefined && FINAL in out) return [{ type: "tool-call", toolCallId: "final", toolName: "final_answer", input: JSON.stringify(out[FINAL]) }];
           if (out !== undefined) return [{ type: "text", text: JSON.stringify(out) }];
         }
         throw new Error("the stand-in model has no answer for this prompt");
@@ -959,7 +972,7 @@ async function standIn(): Promise<void> {
 }
 
 /** A strut started in this process on a LadybugDB file in `root`, with this package installed from this directory as a box's admin installs it. */
-async function startStrut(root: string): Promise<any> {
+async function startStrut(root: string, services?: Record<string, unknown>): Promise<any> {
   await standIn();
   const store = new (await from<any>("store.ts")).MemoryRunStore();
   const { createStrut } = await from<any>("createStrut.ts");
@@ -987,6 +1000,7 @@ async function startStrut(root: string): Promise<any> {
     earnings: false,
     staff: false,
     worker: false,
+    ...(services ? { services } : {}),
   });
   // Installed by a person, as a box's admin does: they own its workflows,
   // so its schedule runs as them. Strut trusts `x-strut-actor` only beside
@@ -1591,6 +1605,9 @@ describe("features on a strut server", () => {
   const auths: string[] = [];
   /** Every first list and every change the stand-in model was asked about. */
   const lists: string[] = [];
+  /** How many first lists in a row the stand-in fails, and every git command strut ran. */
+  let failLists = 0;
+  const gitCalls: string[] = [];
   const sorts: string[] = [];
   /** What the stand-in model answers for a change, by the title it reads in the prompt. One that throws fails the call. */
   const decisions = new Map<string, () => unknown>();
@@ -1723,13 +1740,17 @@ describe("features on a strut server", () => {
     answerers.push((text) => {
       if (text.includes("List the repository's features:")) {
         lists.push(text);
-        return {
+        if (failLists > 0) {
+          failLists--;
+          throw new Error("the model is down");
+        }
+        return finalAnswer({
           features: [
             { name: "Shopping Cart", description: "People put things in a cart and see the total.", docs: "The cart: `src/cart.ts`.", files: ["src/cart.ts", "./src/checkout.ts", "src/gone.ts"] },
             // Someone else's Concept has this name already.
             { name: "Search (acme/shop)", description: "People find things.", docs: "Search.", files: ["src/search.ts"] },
           ],
-        };
+        });
       }
       if (text.includes("this feature's write-up from its history")) {
         writeUps.push(text);
@@ -1743,7 +1764,20 @@ describe("features on a strut server", () => {
       return decide();
     });
     root = await mkdtemp(join(tmpdir(), "strut-code-graph-features-"));
-    strut = await startStrut(root);
+    // The repository on this machine: git reads it in place of github.com, the way strut's own git tests give git a machine of its own.
+    const shop = join(root, "shop");
+    await mkdir(join(shop, "src"), { recursive: true });
+    for (const name of ["cart", "checkout", "gift", "search"]) await writeFile(join(shop, "src", `${name}.ts`), `export const ${name} = 1;\n`);
+    git(root, "init", "--quiet", "--initial-branch=main", shop);
+    git(shop, "add", "-A");
+    git(shop, "commit", "--quiet", "-m", "shop");
+    const { runProcess } = await from<any>("shell.ts");
+    const shell = (req: { cmd: string; args?: string[] }) => {
+      if (req.cmd !== "git") return runProcess(req);
+      gitCalls.push((req.args ?? []).join(" "));
+      return runProcess({ ...req, args: ["-c", `url.${pathToFileURL(shop).href}.insteadOf=${SHOP}`, ...(req.args ?? [])] });
+    };
+    strut = await startStrut(root, { shell });
     // The box's repository, its index and its Concept, as stadeum/code, `check` and Document leave them.
     await once("schema", "graph/create-schema", { type: "Repository", attributes: { url: "string", name: "string", head: "?string" }, key_spec: "url", title_key: "name" });
     await once("repo", "graph/create-node", { node_type: "Repository", node_data: { url: SHOP, name: "shop", head: "h1" } });
@@ -1764,6 +1798,8 @@ describe("features on a strut server", () => {
     await once("theirs", "graph/create-node", { node_type: "Concept", node_data: { name: "Search (acme/shop)", description: "Someone's own notes on search" } });
     // Two merged in the last ten days, and one of them at the same second as upkeep; one merged long ago; one never merged; one commit straight to main.
     merged(5, "Old checkout", 20, ["src/checkout.ts"]);
+    // Inside the workflow's 10 days, outside the 7 a person chooses below: never read.
+    merged(12, "Before the lookback", 8, ["src/cart.ts"]);
     merged(1, "Add a cart", 3, ["src/cart.ts", "src/missing.ts"]);
     merged(2, "Gift cards", 2, ["src/gift.ts", "src/cart.ts"]);
     merged(3, "chore: bump deps", 2, ["package.json"]);
@@ -1813,16 +1849,49 @@ describe("features on a strut server", () => {
     await once("off", "stadeum/code-graph/settings", { repository: SHOP, index: false });
     assert.match(await refused("refused", "stadeum/code-graph/settings", { repository: SHOP, features: true }), /turn its index on to map its features/);
     await once("on", "stadeum/code-graph/settings", { repository: SHOP, index: true });
-    const on = await once("features-on", "stadeum/code-graph/settings", { repository: SHOP, features: true });
-    assert.deepEqual({ index: on.index, document: on.document, features: on.features }, { index: true, document: true, features: true });
+    const on = await once("features-on", "stadeum/code-graph/settings", { repository: SHOP, features: true, lookback_days: 7, feature_detail: "more" });
+    assert.deepEqual(
+      { index: on.index, document: on.document, features: on.features, lookback_days: on.lookback_days, feature_detail: on.feature_detail },
+      { index: true, document: true, features: true, lookback_days: 7, feature_detail: "more" },
+    );
+    // Changed, and put back to its default.
+    assert.equal((await once("fewer", "stadeum/code-graph/settings", { repository: SHOP, feature_detail: "fewer" })).feature_detail, "fewer");
+    const back = await once("by-size", "stadeum/code-graph/settings", { repository: SHOP, feature_detail: null });
+    assert.deepEqual({ detail: back.feature_detail, lookback: back.lookback_days, features: back.features }, { detail: undefined, lookback: 7, features: true });
+    assert.match(await refused("bad-detail", "stadeum/code-graph/settings", { repository: SHOP, feature_detail: "lots" }), /fewer|more|invalid/i);
+    await once("fewer-again", "stadeum/code-graph/settings", { repository: SHOP, feature_detail: "fewer" });
+    const r = (await once("status", "stadeum/code-graph/indexes", {})).repositories.find((x: any) => x.url === SHOP);
+    assert.deepEqual({ lookback_days: r.lookback_days, feature_detail: r.feature_detail }, { lookback_days: 7, feature_detail: "fewer" });
+  });
+
+  it("tries a first list's agent once more when it fails, then waits: the run goes on, and nothing is listed", async () => {
+    failLists = 100;
+    const asked = lists.length;
+    await run();
+    assert.ok(lists.length - asked >= 2, `tried again: ${lists.length - asked} calls`);
+    assert.deepEqual(await features(), []);
+    const idx = await index();
+    assert.deepEqual({ swept: idx["swept"] ?? undefined, head: idx["swept_head"] }, { swept: undefined, head: "h1" }, "waits for its head to move");
+    const seen = lists.length;
+    await run();
+    assert.equal(lists.length, seen, "not asked again at the same head");
+    // Turned off and on again, it is due at once.
+    await once("off-again", "stadeum/code-graph/settings", { repository: SHOP, features: false });
+    await once("on-again", "stadeum/code-graph/settings", { repository: SHOP, features: true });
+    failLists = 0;
   });
 
   it("lists the features once, under the repository's Concept, linked to the files the list named, then sorts each change since, oldest first", async () => {
+    const asked = lists.length;
+    const checkouts = gitCalls.length;
     await run();
-    assert.equal(lists.length, 1, "one first list");
-    const list = lists[0]!;
-    assert.match(list, /You are a software architect naming the core features of one repository\./, "the Finding Features Concept's words");
-    assert.match(list, /^It is a small repository: 4 files in its index\. Aim for 2 to 5 features\.$/m);
+    assert.equal(lists.length - asked, 1, "one first list");
+    const list = lists.at(-1)!;
+    assert.match(list, /You are a software architect analyzing a codebase to identify its core\nfeatures\. Your working directory is a checkout of the repository\./, "the Finding Features Concept's words, as the agent's system");
+    assert.match(list, /read its key\nfiles: the README, entry points, route definitions, the main modules\./, "how to explore the checkout");
+    assert.match(list, /^It is a small repository: 4 files in its code index\. Aim for 1 to 3 features \(fewer than its size alone would give, as a person chose\)\.$/m);
+    assert.ok(gitCalls.slice(checkouts).some((c) => / worktree add .*\/shop /.test(c)), "the agent's working directory, a checkout of the repository");
+    assert.ok(gitCalls.some((c) => c.includes(SHOP)), "read from its address, which git here reads from the copy on this machine");
     assert.match(list, /<concept>\nA small shop on the web\n\nSells things to people\.\n<\/concept>/);
     assert.match(list, /^src\/cart\.ts — Holds the cart's items and its total\.$/m);
 
