@@ -1,0 +1,74 @@
+description: Read a repo's merged pull requests and commits since the last one read, oldest first, sort each into its features, write up the features they touched and put their links to the code right.
+input:
+  url:
+    type: string
+    description: The repository's url
+params:
+  # The most changes one run reads: the rest wait for the next run.
+  max_changes: 50
+  # GitHub's REST API. The run's token is sent only to this address: set
+  # to any other, it is read with none.
+  api: https://api.github.com
+steps:
+  - id: changes
+    type: changes
+    config:
+      url: "{{ input.url }}"
+      api: "{{ params.api }}"
+      max_changes: "{{ params.max_changes }}"
+  # One at a time, oldest first: each decision reads the features as the
+  # one before left them. One whose call failed stops the rest: each waits
+  # for the change before it to be read.
+  - id: sort
+    type: foreach
+    config:
+      items: "{{ changes.changes }}"
+      concurrency: 1
+      body:
+        id: change
+        type: subflow
+        config:
+          workflow: feature-change
+          input:
+            url: "{{ input.url }}"
+            change: "{{ $current }}"
+  # How a write-up is written: a Concept, so it is changed with no release.
+  - id: page
+    type: context/concept
+    config:
+      name: Feature Docs
+      tool: ""
+  # A prompt for each feature a change touched this run: none when none was.
+  - id: prompts
+    type: summary-prompts
+    config:
+      url: "{{ input.url }}"
+      applied: "{{ sort }}"
+      instructions: "{{ page.text }}"
+  # One call for each, four at a time, each in a workflow of its own so its
+  # retry and onError apply: a call that fails twice is left out.
+  - id: write
+    type: foreach
+    config:
+      items: "{{ prompts.prompts }}"
+      concurrency: 4
+      body:
+        id: feature
+        type: subflow
+        config:
+          workflow: feature-docs
+          input:
+            prompt: "{{ $current }}"
+  - id: summaries
+    type: summaries
+    config:
+      url: "{{ input.url }}"
+      asked: "{{ prompts.asked }}"
+      answers: "{{ write }}"
+      edited: "{{ prompts.edited }}"
+  # Last, every sweep: the features' and changes' links to the code, put right.
+  - id: links
+    type: links
+    config:
+      url: "{{ input.url }}"
+      touched: "{{ prompts.features }}"

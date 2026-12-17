@@ -1,0 +1,48 @@
+type_description: One change to a repository's code, a merged pull request or a commit made straight to its default branch, as the features sweep read it - what it did, the files it changed and the features it belongs to. Kept by the stadeum/code-graph package.
+# The index's own domain. A search that names one of its types reads only
+# code, and a search for anything else does not read through it.
+domain: code
+# Left out of a search that names no type or domain, like every type of the
+# domain: a repository's history would crowd out everything else.
+untyped_search: false
+# Read again from GitHub whenever it is wanted: a delete removes the node
+# for good, and nothing is kept to restore.
+erase_on_delete: true
+attributes:
+  # Its identity: a hash of the repository's address, its kind and its
+  # number or sha.
+  change_id: string
+  # The repository's address: its Repository node's `url`.
+  repo: string
+  # pull_request or commit.
+  kind: string
+  # A pull request's number, or a commit's sha.
+  number: ?int
+  sha: ?string
+  # A pull request's title, or a commit message's first line.
+  title: string
+  # Its page on GitHub.
+  url: string
+  # When it merged, or was committed (ISO).
+  at: string
+  # What it does, in the sweep's model's words: a sentence, or a sentence
+  # and a few points for a large one. A change the upkeep filter passed by
+  # has its title here.
+  summary: string
+  # The paths it changed.
+  files: list
+  # What it added that matters, each `<path>: <name>, <name>`.
+  declarations: ?list
+  # Short technical tags the model gave it.
+  themes: ?list
+  # Why it was passed by with no model call: the upkeep pattern its title matched.
+  skipped: ?string
+  # What sorting it cost, in dollars.
+  cost: ?float
+key_spec: change_id
+# What search reads: its title and what it does.
+index: [title, summary]
+title_key: title
+edges:
+  - [TOUCHES, Concept]
+  - [MODIFIES, CodeFile]

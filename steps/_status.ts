@@ -1,6 +1,6 @@
 import { z } from "strut";
 
-/** One repository's code index, and its Concept, as `indexes` and `settings` answer them. */
+/** One repository's code index, its Concept and its features, as `indexes` and `settings` answer them. */
 export const status = z.object({
   url: z.string(),
   document: z.boolean().describe("It has a Concept of its own, `owner/repo`, written from its docs as they change: off unless a person turned it on"),
@@ -20,4 +20,11 @@ export const status = z.object({
   files: z.number().optional().describe("How many files the index holds"),
   estimate: z.number().optional().describe("What describing them all would cost, in dollars, at the default model: a cost for each file"),
   spent: z.number().optional().describe("What its descriptions have cost so far, in dollars"),
+  features: z.boolean().describe("Its features are mapped: a Concept for each under its own Concept, sorted from its merged pull requests and commits as they come: off unless a person turned it on"),
+  feature_count: z.number().optional().describe("How many feature Concepts it has, once they are listed"),
+  swept: z.string().optional().describe("The time of the newest change its features were sorted from"),
+  changes_left: z.number().optional().describe("Changes found and not read yet: the next run reads them first"),
+  features_spent: z.number().optional().describe("What mapping its features has cost so far, in dollars"),
+  lookback_days: z.number().optional().describe("How many days back its first list of features reads, as a person chose: unset is the workflow's default (10). Read only when its features are first listed"),
+  feature_detail: z.enum(["fewer", "more"]).optional().describe("How detailed its first list of features is, as a person chose: fewer or more features than its size gives. Unset aims by its size alone. Read only when its features are first listed"),
 });

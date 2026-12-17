@@ -1,4 +1,4 @@
-description: Drop a repo's index when the repo left the box or its index was turned off, and its Concept when the repo left.
+description: Drop a repo's index when the repo left the box or its index was turned off, and its Concept, features and changes when the repo left.
 input:
   # The deleted Repository's values as they were: strut hands them to a
   # workflow started by `on: deleted`, and `check` hands the url of one

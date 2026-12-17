@@ -17,6 +17,8 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,7 +26,9 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { KINDS, LINKS, TYPES, codeId, filesIn, globRe, parsedSize, pending as pendingOf, plan, repeats, statusOf, wanted, wordsOf, type Ctx, type Have, type Index, type Parsed, type ParsedNode } from "./steps/_graph.ts";
 import { DESCRIBED, asks, estimate, next, promptFor, windows } from "./steps/_describe.ts";
-import { conceptName } from "./steps/_document.ts";
+import { conceptName, textOf } from "./steps/_document.ts";
+import { SKIP, advance, bareName, changePromptFor, decisionOf, featureName, firstLists, idsOf, importances, isRead, listPromptFor, namedIn, sizeOf, stamps, summaryPromptFor, upkeep, withThemes, type Past } from "./steps/_features.ts";
+import { changeText, changesSince, commitText, github as githubApi, githubRepo, isGitHubApi, pullRequestText, type GitHub } from "./steps/_github.ts";
 
 const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
 const HERE = resolve(".");
@@ -192,7 +196,7 @@ describe("what a pass is planned from", () => {
 
   it("declares in graph/ every type and every link the steps write", async () => {
     const files = (await readdir(join(HERE, "graph"))).filter((f) => f.endsWith(".yaml")).map((f) => f.slice(0, -5));
-    assert.deepEqual(files.sort(), [...TYPES, "CodeIndex"].sort());
+    assert.deepEqual(files.sort(), [...TYPES, "CodeIndex", "CodeChange"].sort());
     assert.deepEqual([...new Set(Object.values(KINDS).map((kind) => kind.type))].sort(), [...TYPES].sort());
     const declared: string[] = [];
     for (const type of TYPES) {
@@ -201,6 +205,9 @@ describe("what a pass is planned from", () => {
     }
     const written = LINKS.flatMap((l) => l.targets.map((t) => `${l.source} ${l.edge} ${t}`));
     assert.deepEqual(declared.sort(), written.sort());
+    // A change's links: the features it belongs to, and the files it changed.
+    const change = await readFile(join(HERE, "graph", "CodeChange.yaml"), "utf8");
+    assert.deepEqual([...change.matchAll(/^\s+- \[([A-Z_]+), ([A-Za-z]+)\]$/gm)].map((m) => `${m[1]} ${m[2]}`), ["TOUCHES Concept", "MODIFIES CodeFile"]);
   });
 });
 
@@ -335,19 +342,20 @@ describe("a person's settings for a repository", () => {
   const at = (repo: string, fields: Partial<Index> = {}): Index => ({ ref_id: `ref-${repo}`, repo, ...fields });
 
   it("documents, indexes and describes no repository until a person says otherwise", () => {
-    assert.deepEqual(statusOf("https://example.test/acme/a", undefined), { url: "https://example.test/acme/a", document: false, index: false, describe: false });
+    assert.deepEqual(statusOf("https://example.test/acme/a", undefined), { url: "https://example.test/acme/a", document: false, index: false, describe: false, features: false });
     assert.deepEqual(statusOf("https://example.test/acme/a", at("https://example.test/acme/a", { commit: "a1", nodes: 3, indexing: true, describe: true })), {
       url: "https://example.test/acme/a",
       document: false,
       index: true,
       describe: true,
+      features: false,
       commit: "a1",
       nodes: 3,
     });
     // An index not turned on is not described, whatever was left on the node.
     assert.equal(statusOf("x", at("x", { describe: true })).describe, false);
     // Documented with no index: its Concept is written from its docs, not its code.
-    assert.deepEqual(statusOf("x", at("x", { document: true, documented: "d1", documentInputs: "i.g", documentText: "t" })), { url: "x", document: true, index: false, describe: false, documented: "d1" });
+    assert.deepEqual(statusOf("x", at("x", { document: true, documented: "d1", documentInputs: "i.g", documentText: "t" })), { url: "x", document: true, index: false, describe: false, features: false, documented: "d1" });
   });
 
   it("names a repository's Concept `owner/repo`, the last two parts of its address", () => {
@@ -446,7 +454,7 @@ describe("what the model is asked to describe", () => {
   });
 
   it("puts every type in the `code` domain and out of untyped search, so code is found only when it is asked for", async () => {
-    for (const type of [...TYPES, "CodeIndex"]) {
+    for (const type of [...TYPES, "CodeIndex", "CodeChange"]) {
       const yaml = await readFile(join(HERE, "graph", `${type}.yaml`), "utf8");
       assert.match(yaml, /^domain: code$/m, type);
       // Every type of the domain, or an untyped search still reads its index.
@@ -484,6 +492,378 @@ describe("what the model is asked to describe", () => {
     const want = wanted(URL_, PARSED);
     assert.equal(want.get(k("Function:src/a.ts:Calc.add"))?.data["words"], "calc add");
     assert.equal(want.get(k("Function:src/a.ts:run"))?.data["words"], undefined);
+  });
+});
+
+describe("what the features sweep reads and writes", () => {
+  const T = "2026-12-10T12:00:00Z";
+  const at = (seconds: number) => new Date(Date.parse(T) + seconds * 1000).toISOString();
+
+  it("lists the merged pull requests and the commits made straight to the branch since the checkpoint, oldest first, and stops reading at it", async () => {
+    const calls: string[] = [];
+    const filler = Array.from({ length: 96 }, (_, i) => ({ number: 100 + i, title: "old", merged_at: at(-9000 - i), updated_at: at(-9000 - i) }));
+    const pulls = [
+      { number: 12, title: "Twelve", merged_at: at(120), updated_at: at(180), merge_commit_sha: "m12", html_url: "https://github.com/acme/app/pull/12" },
+      { number: 11, title: "Closed, never merged", merged_at: null, updated_at: at(120) },
+      { number: 10, title: "Read already, at the checkpoint", merged_at: T, updated_at: at(60) },
+      { number: 9, title: "Nine, at the checkpoint", merged_at: T, updated_at: at(30) },
+      ...filler,
+    ];
+    pulls.splice(4, 0, { number: 8, title: "Eight, at the same second", merged_at: T, updated_at: at(10) });
+    pulls.length = 100;
+    const commits = [
+      { sha: "m12", commit: { message: "Twelve (#12)", committer: { date: at(120) } } },
+      { sha: "x2", commit: { message: "Part of a merged pull request", committer: { date: at(60) } } },
+      { sha: "x1", commit: { message: "Straight to main\n\nWith a body", committer: { date: at(60) } }, html_url: "https://github.com/acme/app/commit/x1" },
+      { sha: "x0", commit: { message: "Read already", committer: { date: T } } },
+    ];
+    const gh: GitHub = {
+      owner: "acme",
+      repo: "app",
+      async get(path, query) {
+        calls.push(`${path}${query ? ` ${JSON.stringify(query)}` : ""}`);
+        if (path === "/pulls") return query?.["page"] === 1 ? pulls : [];
+        if (path === "/commits") return commits;
+        if (path === "/commits/x1/pulls") return [];
+        if (path === "/commits/x2/pulls") return [{ number: 3, merged_at: at(-50) }];
+        throw new Error(`not asked for: ${path}`);
+      },
+    };
+    const found = await changesSince(gh, T, ["#10", "x0"]);
+    assert.deepEqual(
+      found.map((c) => `${c.kind} ${c.id} ${c.title}`),
+      ["pull_request #8 Eight, at the same second", "pull_request #9 Nine, at the checkpoint", "commit x1 Straight to main", "pull_request #12 Twelve"],
+    );
+    assert.deepEqual(found[2], { kind: "commit", id: "x1", sha: "x1", title: "Straight to main", url: "https://github.com/acme/app/commit/x1", at: at(60) });
+    assert.deepEqual(found[3], { kind: "pull_request", id: "#12", number: 12, title: "Twelve", url: "https://github.com/acme/app/pull/12", at: at(120) });
+    assert.deepEqual(calls, [
+      `/pulls {"state":"closed","sort":"updated","direction":"desc","per_page":100,"page":1}`,
+      `/commits {"since":"${new Date(T).toISOString()}","per_page":100,"page":1}`,
+      "/commits/x2/pulls",
+      "/commits/x1/pulls",
+    ], "one page of pull requests: its last one was updated before the checkpoint; a merge commit is known without asking");
+  });
+
+  it("asks about no commit merged in from a branch: the merge that brought it is its change", async () => {
+    const calls: string[] = [];
+    const commit = (sha: string, parents: string[], seconds: number) => ({ sha, parents: parents.map((p) => ({ sha: p })), commit: { message: sha, committer: { date: at(seconds) } }, html_url: `https://github.com/acme/app/commit/${sha}` });
+    // The head merges #12's branch (b1, b2), and x1 went straight to main before it.
+    const commits = [commit("m12", ["x1", "b2"], 120), commit("b2", ["b1"], 90), commit("x1", ["x0"], 80), commit("b1", ["x0"], 70), commit("x0", [], 10)];
+    const gh: GitHub = {
+      owner: "acme",
+      repo: "app",
+      async get(path) {
+        calls.push(path);
+        if (path === "/pulls") return [{ number: 12, title: "Twelve", merged_at: at(120), updated_at: at(120), merge_commit_sha: "m12" }];
+        if (path === "/commits") return commits;
+        if (path.endsWith("/pulls")) return [];
+        throw new Error(`not asked for: ${path}`);
+      },
+    };
+    const found = await changesSince(gh, T, []);
+    assert.deepEqual(found.map((c) => c.id), ["x0", "x1", "#12"]);
+    assert.deepEqual(calls, ["/pulls", "/commits", "/commits/x1/pulls", "/commits/x0/pulls"], "b1 and b2 come with #12's merge");
+  });
+
+  it("asks for no comments a pull request says it has none of", async () => {
+    const calls: string[] = [];
+    const gh: GitHub = {
+      owner: "acme",
+      repo: "app",
+      async get(path) {
+        calls.push(path);
+        if (path === "/pulls/7") return { number: 7, title: "Seven", body: "", user: { login: "ada" }, comments: 0, review_comments: 0, html_url: "https://github.com/acme/app/pull/7" };
+        return [];
+      },
+    };
+    const { files } = await changeText(gh, { kind: "pull_request", id: "#7", number: 7, title: "Seven", url: "", at: T });
+    assert.deepEqual(files, []);
+    assert.deepEqual(calls.sort(), ["/pulls/7", "/pulls/7/commits", "/pulls/7/files", "/pulls/7/reviews"]);
+  });
+
+  it("passes upkeep by with no model call: stakgraph's patterns, case-blind", async () => {
+    assert.equal(upkeep("chore: tidy the scripts"), "^chore:");
+    assert.equal(upkeep("Bump lodash from 4.17.20 to 4.17.21"), "^bump");
+    assert.equal(upkeep("Fix a typo in the README"), "typo");
+    assert.equal(upkeep("Update the dependabot config"), "dependabot");
+    assert.equal(upkeep("docs: how to run it"), "^docs:");
+    assert.equal(upkeep("ci: cache yarn"), "^ci:");
+    assert.equal(upkeep("Add a shopping cart"), undefined);
+    assert.equal(upkeep("Add a shopping cart", ["cart"]), "cart");
+    const yaml = await readFile(join(HERE, "workflows", "feature-change.yaml"), "utf8");
+    assert.equal(/^  skip: (.+)$/m.exec(yaml)?.[1], JSON.stringify(SKIP).replace(/,/g, ", "), "the workflow's param is the default");
+  });
+
+  it("names a feature with its repository, once, so it never lands on another Concept", () => {
+    assert.equal(featureName("Real-time Chat", "stakwork/sphinx"), "Real-time Chat (stakwork/sphinx)");
+    assert.equal(featureName("Real-time Chat (stakwork/sphinx)", "stakwork/sphinx"), "Real-time Chat (stakwork/sphinx)", "not twice when the model added it");
+    assert.equal(featureName("  Jobs \n", "stakwork/strut"), "Jobs (stakwork/strut)");
+    assert.equal(featureName("", "stakwork/strut"), "");
+    assert.equal(bareName("Jobs (stakwork/strut)", "stakwork/strut"), "Jobs");
+    assert.equal(bareName("Jobs", "stakwork/strut"), "Jobs");
+  });
+
+  it("aims for more features the more files a repository has, as stakgraph does", () => {
+    assert.deepEqual(sizeOf(30), { size: "small", min: 2, max: 5 });
+    assert.deepEqual(sizeOf(31), { size: "medium", min: 4, max: 10 });
+    assert.deepEqual(sizeOf(200), { size: "medium", min: 4, max: 10 });
+    assert.deepEqual(sizeOf(201), { size: "large", min: 6, max: 15 });
+    // A person's choice moves it one step either way.
+    assert.deepEqual(sizeOf(30, "fewer"), { size: "small", min: 1, max: 3 });
+    assert.deepEqual(sizeOf(30, "more"), { size: "small", min: 4, max: 10 });
+    assert.deepEqual(sizeOf(201, "fewer"), { size: "large", min: 4, max: 10 });
+    assert.deepEqual(sizeOf(201, "more"), { size: "large", min: 10, max: 25 });
+  });
+
+  it("gives each feature a short id the model answers with, one each", () => {
+    assert.deepEqual(idsOf(["Shopping Cart", "Shopping-Cart", "Ümlaut Ärger", "!!"]), ["shopping-cart", "shopping-cart-2", "ümlaut-ärger", "feature"]);
+  });
+
+  it("keeps where the sweep has read to: the newest time read, and what was read at exactly that time", () => {
+    const cp = { swept: "2026-12-10T12:00:00Z", ids: ["#10"] };
+    assert.equal(isRead(cp, { at: at(-1), id: "#9" }), true);
+    assert.equal(isRead(cp, { at: "2026-12-10T12:00:00.000Z", id: "#10" }), true, "the same time, written either way");
+    assert.equal(isRead(cp, { at: T, id: "#11" }), false);
+    assert.equal(isRead(cp, { at: at(1), id: "#12" }), false);
+    assert.equal(isRead({ ids: [] }, { at: T, id: "#1" }), false);
+    assert.deepEqual(advance(cp, { at: T, id: "#11" }), { swept: cp.swept, ids: ["#10", "#11"] });
+    assert.deepEqual(advance(cp, { at: at(1), id: "#12" }), { swept: at(1), ids: ["#12"] });
+    assert.deepEqual(advance(cp, { at: at(-1), id: "#9" }), cp, "never back");
+  });
+
+  it("keeps the last themes, each once, the newest last", () => {
+    assert.deepEqual(withThemes(["jwt", "redis"], ["oauth", "jwt", " "]), ["redis", "oauth", "jwt"]);
+    assert.deepEqual(withThemes(["a", "b", "c"], ["d"], 3), ["b", "c", "d"]);
+  });
+
+  it("reads each feature's text as written from the CodeIndex: `<name>@<hash>`", () => {
+    assert.deepEqual([...stamps(["Chat (a/b)@1f2e", "Mail @home (a/b)@99", "bad"])], [["Chat (a/b)", "1f2e"], ["Mail @home (a/b)", "99"]]);
+    assert.deepEqual([...stamps(undefined)], []);
+  });
+
+  it("hands the first list's agent the repository's Concept and what its index knows, as a start", () => {
+    const prompt = listPromptFor({
+      repository: "acme/shop",
+      url: "https://github.com/acme/shop",
+      concept: { description: "A small shop", docs: "Sells things." },
+      files: [{ path: "src/z.ts" }, { path: "src/cart.ts", description: "Holds the cart" }],
+      endpoints: [{ path: "src/api.ts", name: "/cart", verb: "GET", description: "Reads the cart" }],
+      pages: [],
+    });
+    assert.match(prompt, /^Repository: acme\/shop \(https:\/\/github\.com\/acme\/shop\)\nYour working directory is a checkout of it/);
+    assert.match(prompt, /^It is a small repository: 2 files in its code index\. Aim for 2 to 5 features\.$/m);
+    assert.match(prompt, /<concept>\nA small shop\n\nSells things\.\n<\/concept>/);
+    assert.match(prompt, /<files>\nsrc\/cart\.ts — Holds the cart\nsrc\/z\.ts\n<\/files>/, "by path, each with its description");
+    assert.match(prompt, /<endpoints>\nGET \/cart \(src\/api\.ts\) — Reads the cart\n<\/endpoints>/);
+    assert.doesNotMatch(prompt, /<pages>/, "none, so not listed");
+    assert.match(prompt, /each file's path relative to the repository's root\.$/);
+    assert.match(listPromptFor({ repository: "a/b", url: "u", detail: "more", concept: {}, files: [{ path: "a.ts" }], endpoints: [], pages: [] }), /Aim for 4 to 10 features \(more than its size alone would give, as a person chose\)\./);
+    // Too many to describe: paths alone; still too many: as many as fit, and how many more the checkout holds.
+    const many = Array.from({ length: 600 }, (_, i) => ({ path: `src/f${i}.ts`, description: "d".repeat(200) }));
+    const bare = listPromptFor({ repository: "a/b", url: "u", concept: {}, files: many, endpoints: [], pages: [] });
+    assert.match(bare, /\nIts files:\n<files>\nsrc\/f0\.ts\n/);
+    assert.doesNotMatch(bare, /ddddd/);
+    assert.match(bare, /Aim for 6 to 15 features/);
+    const huge = listPromptFor({ repository: "a/b", url: "u", concept: {}, files: Array.from({ length: 40_000 }, (_, i) => ({ path: `src/a/long/path/${String(i).padStart(5, "0")}.ts` })), endpoints: [], pages: [] });
+    assert.ok(huge.length <= 40_000, `${huge.length} characters`);
+    const shown = (huge.match(/^src\/a\/long\/path\/\d+\.ts$/gm) ?? []).length;
+    assert.ok(shown > 1000, `${shown} shown`);
+    assert.match(huge, new RegExp(`^\\(and ${40_000 - shown} more: the checkout holds them\\)$`, "m"));
+    assert.match(huge, /relative to the repository's root\.$/, "and still the task, last");
+  });
+
+  it("asks about a change with the features by id and how many changes each has, and the newest themes first", () => {
+    const prompt = changePromptFor({
+      instructions: "Sort it.",
+      repository: "acme/shop",
+      features: [
+        { id: "shopping-cart", name: "Shopping Cart", description: "People fill a cart.", changes: 1 },
+        { id: "gift-cards", name: "Gift Cards", description: "People pay with gift cards.", changes: 3 },
+      ],
+      themes: ["cart", "payments"],
+      change: "# Pull request #2: Gift cards\n",
+    });
+    assert.ok(prompt.startsWith("Sort it.\n"));
+    assert.match(prompt, /## Current features\n\n- \*\*Shopping Cart\*\* \(`shopping-cart`\): People fill a cart\. \[1 change\]\n- \*\*Gift Cards\*\* \(`gift-cards`\): People pay with gift cards\. \[3 changes\]\n/);
+    assert.match(prompt, /## Recent technical themes \(the last 2, newest first\)\n\npayments, cart\n/);
+    assert.match(prompt, /\n# Pull request #2: Gift cards\n\nSort this change/);
+    const empty = changePromptFor({ instructions: "", repository: "a/b", features: [], themes: [], change: "x" });
+    assert.match(empty, /No features yet\./);
+    assert.match(empty, /No themes yet\./);
+    assert.match(empty, /^Decide which of the repository's features/, "something to go by with no Concept");
+  });
+
+  it("reads an answer against the features it was given: an id it was not given is passed by, a feature it starts that is there already is added to", () => {
+    const features = [
+      { id: "shopping-cart", name: "Shopping Cart (acme/shop)" },
+      { id: "search", name: "Search (acme/shop)" },
+    ];
+    const d = decisionOf(
+      {
+        actions: ["add", "create"],
+        existing: ["shopping-cart", "made-up"],
+        create: [{ name: "Gift Cards", description: " People pay\nwith gift cards. " }, { name: "Search", description: "Finds things" }, { name: "Gift Cards (acme/shop)", description: "Again" }],
+        update: [{ id: "search", description: "Finds things, fast" }, { id: "nope", description: "x" }],
+        themes: ["payments", " "],
+        summary: " Adds gift cards. ",
+        reasoning: "r",
+        declarations: [{ file: "src/gift.ts", names: ["redeem", "balance"] }, { file: "src/x.ts", names: [] }],
+      },
+      features,
+      "acme/shop",
+    );
+    assert.deepEqual(d, {
+      touch: ["Shopping Cart (acme/shop)", "Search (acme/shop)"],
+      create: [{ name: "Gift Cards (acme/shop)", description: "People pay with gift cards." }],
+      update: [{ name: "Search (acme/shop)", description: "Finds things, fast" }],
+      themes: ["payments"],
+      summary: "Adds gift cards.",
+      declarations: ["src/gift.ts: redeem, balance"],
+    });
+    // Ids without `add` are not added to; `ignore` adds and creates nothing.
+    assert.deepEqual(decisionOf({ actions: ["ignore"], existing: ["search"], create: [{ name: "X", description: "y" }], update: [], themes: [], summary: "s", reasoning: "r" }, features, "acme/shop")?.touch, []);
+    assert.equal(decisionOf({ text: "no" }, features, "acme/shop"), undefined, "not an answer");
+    assert.equal(decisionOf(undefined, features, "acme/shop"), undefined);
+  });
+
+  it("hands the model a pull request's title, body, files with their patches cut at 100 lines, reviews, comments and commits, and a commit's message and files", () => {
+    const patch = Array.from({ length: 150 }, (_, i) => `+line ${i}`).join("\n");
+    const text = pullRequestText({
+      pr: { number: 7, title: "Add a cart", body: "It adds a cart.", user: { login: "ada" }, merged_at: T, merged_by: { login: "bob" }, head: { ref: "cart" }, base: { ref: "main" }, additions: 150, deletions: 0, changed_files: 2, html_url: "https://github.com/acme/shop/pull/7" },
+      files: [{ filename: "src/cart.ts", status: "added", additions: 150, deletions: 0, patch }, { filename: "logo.png", status: "added" }],
+      reviews: [{ user: { login: "bob" }, state: "APPROVED", body: "Looks right." }, { user: { login: "cy" }, state: "COMMENTED", body: "a note" }],
+      reviewComments: [{ user: { login: "bob" }, path: "src/cart.ts", line: 3, body: "Why?" }],
+      comments: [{ user: { login: "ada" }, body: "Because." }],
+      commits: [{ sha: "abcdef123", commit: { author: { name: "Ada" }, message: "Add a cart\n\nlong body" } }],
+    });
+    assert.match(text, /^# Pull request #7: Add a cart\n/);
+    assert.match(text, /## Description\n\nIt adds a cart\./);
+    assert.match(text, /\+line 99\n… 50 more lines\n```/, "a patch cut at 100 lines");
+    assert.doesNotMatch(text, /\+line 100\n/);
+    assert.match(text, /### logo\.png\n\nadded, \+0 -0\n\n\(no patch: a binary file, or too large\)/);
+    assert.match(text, /@bob, approved:\n> Looks right\./);
+    assert.doesNotMatch(text, /a note/, "a review that only commented is in the comments, not the reviews");
+    assert.match(text, /@bob on src\/cart\.ts, line 3:\n> Why\?/);
+    assert.match(text, /@ada:\n> Because\./);
+    assert.match(text, /- abcdef1 Ada: Add a cart$/m);
+    const commit = commitText({ sha: "0123456789", html_url: "u", commit: { message: "Fix search\n\nRanks by title first.", author: { name: "Ada", date: T } }, files: [{ filename: "src/search.ts", status: "modified", additions: 1, deletions: 1, patch: "-a\n+b" }], stats: { additions: 1, deletions: 1 } });
+    assert.match(commit, /^# Commit 0123456: Fix search\n/);
+    assert.match(commit, /## Message\n\nRanks by title first\./);
+    assert.match(commit, /### src\/search\.ts\n\nmodified, \+1 -1\n\n```diff\n-a\n\+b\n```/);
+  });
+
+  it("reads GitHub repositories only, by their owner and name", () => {
+    assert.deepEqual(githubRepo("https://github.com/stakwork/strut"), { owner: "stakwork", repo: "strut" });
+    assert.deepEqual(githubRepo("https://github.com/stakwork/strut.git"), { owner: "stakwork", repo: "strut" });
+    assert.equal(githubRepo("https://gitlab.com/acme/app"), undefined);
+    assert.equal(githubRepo("file:///tmp/acme/app"), undefined);
+  });
+
+  it("sends the run's token to GitHub's own API only, never to another address", async () => {
+    const sent: Array<[string, string | undefined]> = [];
+    const ctx: Ctx = {
+      services: {
+        http: async (url, opts) => (sent.push([new URL(url).origin, opts?.headers?.["authorization"]]), { status: 200, ok: true, headers: {}, body: {} }),
+        secrets: { get: async () => undefined, git: async () => "person-token" },
+      },
+    };
+    for (const api of [undefined, "https://api.github.com/", "https://api.github.com.evil.test", "http://127.0.0.1:9", "https://evil.test/api.github.com"]) {
+      await (await githubApi(ctx, "https://github.com/acme/app", api))!.get("");
+    }
+    assert.deepEqual(sent, [
+      ["https://api.github.com", "Bearer person-token"],
+      ["https://api.github.com", "Bearer person-token"],
+      ["https://api.github.com.evil.test", undefined],
+      ["http://127.0.0.1:9", undefined],
+      ["https://evil.test", undefined],
+    ]);
+    assert.equal(isGitHubApi("http://api.github.com"), false, "not over plain http");
+    assert.equal(isGitHubApi("not an address"), false);
+  });
+
+  it("reads the first list's files by the names of the features, whatever a name or a path holds", () => {
+    const names = ["Mail (a/b)", "Mail @home (a/b)"];
+    const got = firstLists(["Mail (a/b)@src/mail.ts", "Mail @home (a/b)@src/@types/home.ts", "Gone (a/b)@src/x.ts"], names);
+    assert.deepEqual([...got].map(([n, p]) => [n, [...p]]), [["Mail (a/b)", ["src/mail.ts"]], ["Mail @home (a/b)", ["src/@types/home.ts"]]]);
+  });
+
+  it("weighs a feature's files as stakgraph does: the share of its changes that touched each, higher when its write-up names it, and 1 for its first list's", () => {
+    const w = importances({
+      docs: "The cart lives in `src/cart.ts`; totals are in totals.ts.",
+      history: [["src/cart.ts", "src/price.ts"], ["src/cart.ts"], ["src/lib/totals.ts", "src/cart.ts"], ["src/cart.ts"]],
+      listed: ["src/checkout.ts"],
+    });
+    assert.deepEqual(Object.fromEntries(w), {
+      "src/cart.ts": 1, // named, and every change touched it: 0.5 + 1 × 0.5
+      "src/price.ts": 0.1225, // a quarter of the changes, not named: 0.25 × 0.49
+      "src/lib/totals.ts": 0.625, // named by its file's name: 0.5 + 0.25 × 0.5
+      "src/checkout.ts": 1, // its first list's
+    });
+    assert.equal(namedIn("src/a/b.ts", "see a/b.ts"), true);
+    assert.equal(namedIn("src/a/b.ts", "see c.ts"), false);
+    assert.equal(namedIn("src/a/b.ts", ""), false);
+  });
+
+  it("hands the model a feature's whole history, or its first 8 and last 100 changes, oldest first, and its write-up when it has one", () => {
+    const change = (n: number): Past => ({ kind: "pull_request", number: n, title: `Change ${n}`, at: new Date(Date.UTC(2026, 0, 1) + n * 3_600_000).toISOString(), summary: `Did ${n}.`, files: [`src/f${n}.ts`], declarations: [] });
+    const short = summaryPromptFor({
+      instructions: "Write it up.",
+      repository: "acme/shop",
+      name: "Cart",
+      description: "People fill a cart.",
+      docs: "",
+      history: [change(2), { kind: "commit", sha: "abcdef123", title: "Fix it", at: "2026-01-01T00:30:00Z", summary: "Fixed.", files: [], declarations: ["src/a.ts: fix"] }, change(1)],
+    });
+    assert.match(short, /^Write it up\.\n\nRepository: acme\/shop\nFeature: Cart\nDescription: People fill a cart\.\nChanges in its history: 3 \(2 pull requests, 1 commit\)\n/);
+    assert.match(short, /## Its whole history, oldest first\n\n### Commit abcdef1: Fix it\n\*\*Committed\*\*: 2026-01-01\n\*\*Summary\*\*: Fixed\.\n\*\*New declarations\*\*: src\/a\.ts: fix\n\n### Pull request #1: Change 1\n/);
+    assert.doesNotMatch(short, /Its write-up now/);
+    assert.match(short, /Write this feature's write-up from its history\.$/);
+    const long = summaryPromptFor({ instructions: "", repository: "acme/shop", name: "Cart", description: "d", docs: "It is a cart.", history: Array.from({ length: 120 }, (_, i) => change(i + 1)) });
+    assert.match(long, /## Its write-up now\n\nIt is a cart\.\n\n---/);
+    assert.match(long, /Changes in its history: 120 \(120 pull requests, 0 commits\)/);
+    assert.match(long, /The first 8 and the last 100 changes of its history, oldest first/);
+    assert.match(long, /### Pull request #8: Change 8\n[^#]*\n---\n\*\*\[A gap in the history[^\n]*\n---\n\n### Pull request #21: Change 21\n/);
+    assert.doesNotMatch(long, /#20: Change 20\n/);
+    assert.match(long, /Update this feature's write-up from its history, or answer `unchanged: true` when it still holds\.$/);
+  });
+
+  it("gives the first list's agent read tools only: no shell, and nothing that writes", async () => {
+    const yaml = await readFile(join(HERE, "workflows", "features.yaml"), "utf8");
+    const tools = /toolFilter: \[([^\]]*)\]/.exec(yaml)?.[1]?.split(",").map((t) => t.trim()) ?? [];
+    assert.deepEqual(tools.sort(), ["file_summary", "fulltext_search", "repo_overview"], "a filter that names none would give it every tool");
+  });
+
+  it("asks for each write-up in a workflow of its own, where its retry and onError apply, and reads the Feature Docs Concept whole", async () => {
+    const sweep = await readFile(join(HERE, "workflows", "feature-sweep.yaml"), "utf8");
+    assert.match(sweep, /name: Feature Docs/);
+    assert.match(sweep, /concurrency: 4\n\s+body:\n\s+id: feature\n\s+type: subflow\n\s+config:\n\s+workflow: feature-docs/);
+    assert.equal(sweep.trim().split(/\n  - id: /).at(-1)!.split("\n")[0], "links", "links is the sweep's last step");
+    const docs = await readFile(join(HERE, "workflows", "feature-docs.yaml"), "utf8");
+    assert.match(docs, /type: llm[\s\S]*options:\n\s+retry: \{ max: 1/);
+    const page = (await readFile(join(HERE, "concepts", "Feature Docs.md"), "utf8")).replace(/^---\n[\s\S]*?\n---\n/, "");
+    assert.ok(page.length <= 6000, `a Concept's default read takes it whole: ${page.length} characters`);
+    assert.match(page, /At most 6,000 characters/);
+  });
+
+  it("reads the Sorting Changes Concept whole, though it is longer than a Concept's default read", async () => {
+    const page = await readFile(join(HERE, "concepts", "Sorting Changes.md"), "utf8");
+    const docs = page.replace(/^---\n[\s\S]*?\n---\n/, "");
+    assert.ok(docs.length > 6000, `${docs.length} characters`);
+    const yaml = await readFile(join(HERE, "workflows", "feature-change.yaml"), "utf8");
+    const max = Number(/name: Sorting Changes\n\s+tool: ""\n\s+max: (\d+)/.exec(yaml)?.[1]);
+    assert.ok(max >= docs.length, `read with max ${max}`);
+  });
+
+  it("says a repository's features: off until a person turns them on, never without its index, and how far they have come", () => {
+    const at = (fields: Partial<Index>): Index => ({ ref_id: "r", repo: "x", ...fields });
+    assert.equal(statusOf("x", at({ features: true })).features, false, "not without its index");
+    const s = statusOf("x", at({ indexing: true, features: true, swept: T, sweptIds: ["#1"], sweptHead: "h", themes: ["a"], featureText: ["A (a/b)@1", "B (a/b)@2"], changesLeft: 3, featuresSpent: 0.25 }));
+    assert.deepEqual(
+      { features: s.features, feature_count: s.feature_count, swept: s.swept, changes_left: s.changes_left, features_spent: s.features_spent },
+      { features: true, feature_count: 2, swept: T, changes_left: 3, features_spent: 0.25 },
+    );
+    for (const k of ["sweptIds", "sweptHead", "themes", "featureText", "swept_ids", "feature_text"]) assert.equal(k in s, false, k);
+    assert.equal(statusOf("x", at({ indexing: true, features: true })).feature_count, undefined, "not listed yet");
   });
 });
 
@@ -583,12 +963,97 @@ export function run(n: number): number {
 }
 `;
 
+/** What the stand-in model answers for a prompt it is handed: each block of tests adds its own, which says undefined for a prompt that is not its. */
+const answerers: Array<(text: string) => unknown> = [];
+/** An answer an agent gives: its `final_answer` tool called with it. */
+const FINAL = Symbol("final answer");
+const finalAnswer = (answer: unknown) => ({ [FINAL]: answer });
+let standing = false;
+
+/**
+ * Stand in for every model strut builds, through its hook: the answer is the
+ * first answerer's, as JSON, and an answerer that throws fails the call. A
+ * key that is no one's, so nothing reaches a provider even if the stand-in
+ * were skipped. Registered once: strut's hooks pile up, and the last wins.
+ */
+async function standIn(): Promise<void> {
+  process.env["ANTHROPIC_API_KEY"] = "stand-in";
+  delete process.env["ANTHROPIC_BASE_URL"];
+  if (standing) return;
+  standing = true;
+  const { registerModelWrapper } = await from<any>("extensions.ts");
+  const { mockModel } = await from<any>("privacy/testing/mock-model.ts");
+  const model = mockModel({
+    turns: [
+      (prompt: Array<{ role: string; content: unknown }>) => {
+        const text = prompt.map((m) => (typeof m.content === "string" ? m.content : (m.content as Array<{ text?: string }>).map((part) => part.text ?? "").join(""))).join("\n");
+        for (const answer of answerers) {
+          const out = answer(text) as Record<symbol, unknown> | undefined;
+          if (out !== undefined && FINAL in out) return [{ type: "tool-call", toolCallId: "final", toolName: "final_answer", input: JSON.stringify(out[FINAL]) }];
+          if (out !== undefined) return [{ type: "text", text: JSON.stringify(out) }];
+        }
+        throw new Error("the stand-in model has no answer for this prompt");
+      },
+    ],
+  });
+  registerModelWrapper(() => model);
+}
+
+/** A strut started in this process on a LadybugDB file in `root`, with this package installed from this directory as a box's admin installs it. */
+async function startStrut(root: string, services?: Record<string, unknown>): Promise<any> {
+  await standIn();
+  const store = new (await from<any>("store.ts")).MemoryRunStore();
+  const { createStrut } = await from<any>("createStrut.ts");
+  const { openGraphBackend } = await from<any>("graph/backend.ts");
+  const { PRIVATE_NAMESPACE } = await from<any>("graph/ladybug/namespaces.ts");
+  const { GraphWorkspaceStore } = await from<any>("graph/workspace-store.ts");
+  const graph = await openGraphBackend({ kind: "ladybug", path: join(root, "graph.lbug"), namespace: PRIVATE_NAMESPACE }, { embeddings: false });
+  const strut = await createStrut({
+    workspace: new GraphWorkspaceStore(graph, { materializeDir: join(root, "steps"), appsDir: join(root, "apps") }),
+    dataDir: root,
+    store,
+    serveUi: false,
+    enableChat: false,
+    autoResume: false,
+    orchestrator: false,
+    builder: false,
+    systemWorkflows: false,
+    browserWorkflows: false,
+    privacyWorkflows: false,
+    mediaWorkflows: false,
+    views: false,
+    concepts: { personal: false, claims: false },
+    stt: false,
+    jamie: false,
+    earnings: false,
+    staff: false,
+    worker: false,
+    ...(services ? { services } : {}),
+  });
+  // Installed by a person, as a box's admin does: they own its workflows,
+  // so its schedule runs as them. Strut trusts `x-strut-actor` only beside
+  // its key, which is set for the install alone.
+  const key = `key-${randomBytes(8).toString("hex")}`;
+  process.env["STRUT_API_KEY"] = key;
+  try {
+    const res = await strut.app.request("/packages/install", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}`, "x-strut-actor": "root" },
+      body: JSON.stringify({ ref: `file:${HERE}` }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 201, JSON.stringify(body));
+  } finally {
+    delete process.env["STRUT_API_KEY"];
+  }
+  return strut;
+}
+
 describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakgraph with a `graph` command on PATH (set STAKGRAPH_BIN)" }, () => {
   let root: string;
   let work: string;
   let REPO: string;
   let strut: any;
-  let store: any;
   /** Every prompt the stand-in model was handed, as text: for descriptions, and for repositories' Concepts. */
   const prompts: string[] = [];
   const conceptPrompts: string[] = [];
@@ -677,76 +1142,24 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
     git(root, "init", "--quiet", "--initial-branch=main", work);
     REPO = pathToFileURL(work).href;
 
-    store = new (await from<any>("store.ts")).MemoryRunStore();
-    // The model that writes descriptions, stood in for through strut's hook
-    // on every model it builds: it records what it was handed and answers
-    // each number it was asked with what that number was. A key that is no
-    // one's, so nothing reaches a provider even if the stand-in were skipped.
-    process.env["ANTHROPIC_API_KEY"] = "stand-in";
-    delete process.env["ANTHROPIC_BASE_URL"];
-    const { registerModelWrapper } = await from<any>("extensions.ts");
-    const { mockModel } = await from<any>("privacy/testing/mock-model.ts");
-    const standIn = mockModel({
-      turns: [
-        (prompt: Array<{ role: string; content: unknown }>) => {
-          const text = prompt.map((m) => (typeof m.content === "string" ? m.content : (m.content as Array<{ text?: string }>).map((part) => part.text ?? "").join(""))).join("\n");
-          // A repository's Concept: what it was written from, and which call wrote it.
-          if (text.includes("Write the repository's Concept")) {
-            conceptPrompts.push(text);
-            const name = /^Repository: (\S+)/m.exec(text)?.[1];
-            const files = [...text.matchAll(/^<file path="([^"]+)">$/gm)].map((m) => m[1]).join(", ");
-            const workspaces = /^Workspaces that include it: (.+)$/m.exec(text)?.[1];
-            return [{ type: "text", text: JSON.stringify({ description: `About ${name}`, docs: `Written from ${files}.\n\nWorkspaces: ${workspaces}.\n\nCall ${conceptPrompts.length}.` }) }];
-          }
-          prompts.push(text);
-          const asked = [...(text.split("Describe each of these, by its number:")[1] ?? "").matchAll(/^(\d+)\. (.+)$/gm)];
-          return [{ type: "text", text: JSON.stringify({ descriptions: asked.map((m) => ({ n: Number(m[1]), description: `About ${m[2]}` })) }) }];
-        },
-      ],
+    // The model that writes descriptions and repositories' Concepts: it
+    // records what it was handed and answers each number it was asked with
+    // what that number was, and each Concept with what it was written from.
+    answerers.push((text) => {
+      // A repository's Concept: what it was written from, and which call wrote it.
+      if (text.includes("Write the repository's Concept")) {
+        conceptPrompts.push(text);
+        const name = /^Repository: (\S+)/m.exec(text)?.[1];
+        const files = [...text.matchAll(/^<file path="([^"]+)">$/gm)].map((m) => m[1]).join(", ");
+        const workspaces = /^Workspaces that include it: (.+)$/m.exec(text)?.[1];
+        return { description: `About ${name}`, docs: `Written from ${files}.\n\nWorkspaces: ${workspaces}.\n\nCall ${conceptPrompts.length}.` };
+      }
+      if (!text.includes("Describe each of these, by its number:")) return undefined;
+      prompts.push(text);
+      const asked = [...(text.split("Describe each of these, by its number:")[1] ?? "").matchAll(/^(\d+)\. (.+)$/gm)];
+      return { descriptions: asked.map((m) => ({ n: Number(m[1]), description: `About ${m[2]}` })) };
     });
-    registerModelWrapper(() => standIn);
-    const { createStrut } = await from<any>("createStrut.ts");
-    const { openGraphBackend } = await from<any>("graph/backend.ts");
-    const { PRIVATE_NAMESPACE } = await from<any>("graph/ladybug/namespaces.ts");
-    const { GraphWorkspaceStore } = await from<any>("graph/workspace-store.ts");
-    const graph = await openGraphBackend({ kind: "ladybug", path: join(root, "graph.lbug"), namespace: PRIVATE_NAMESPACE }, { embeddings: false });
-    strut = await createStrut({
-      workspace: new GraphWorkspaceStore(graph, { materializeDir: join(root, "steps"), appsDir: join(root, "apps") }),
-      dataDir: root,
-      store,
-      serveUi: false,
-      enableChat: false,
-      autoResume: false,
-      orchestrator: false,
-      builder: false,
-      systemWorkflows: false,
-      browserWorkflows: false,
-      privacyWorkflows: false,
-      mediaWorkflows: false,
-      views: false,
-      concepts: { personal: false, claims: false },
-      stt: false,
-      jamie: false,
-      earnings: false,
-      staff: false,
-      worker: false,
-    });
-    // Installed by a person, as a box's admin does: they own its workflows,
-    // so its schedule runs as them. Strut trusts `x-strut-actor` only beside
-    // its key, which is set for the install alone.
-    const key = `key-${randomBytes(8).toString("hex")}`;
-    process.env["STRUT_API_KEY"] = key;
-    try {
-      const res = await strut.app.request("/packages/install", {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${key}`, "x-strut-actor": "root" },
-        body: JSON.stringify({ ref: `file:${HERE}` }),
-      });
-      const body = await res.json();
-      assert.equal(res.status, 201, JSON.stringify(body));
-    } finally {
-      delete process.env["STRUT_API_KEY"];
-    }
+    strut = await startStrut(root);
     // The box's repositories are another package's: its type, as far as this one reads it.
     await once("schema", "graph/create-schema", { type: "Repository", attributes: { url: "string", name: "string", head: "?string" }, key_spec: "url", title_key: "name" });
   });
@@ -1205,5 +1618,510 @@ describe("the package on a strut server", { skip: HAS_PARSER ? false : "no stakg
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.fail("the repository's index is still in the graph");
+  });
+});
+
+describe("features on a strut server", () => {
+  const SHOP = "https://github.com/acme/shop";
+  const NAME = "acme/shop";
+  let root: string;
+  let strut: any;
+  let server: Server;
+  let api = "";
+  /** Every request the stand-in GitHub was sent, and the authorization each carried. */
+  const requests: string[] = [];
+  const auths: string[] = [];
+  /** Every first list and every change the stand-in model was asked about. */
+  const lists: string[] = [];
+  /** How many first lists in a row the stand-in fails, and every git command strut ran. */
+  let failLists = 0;
+  const gitCalls: string[] = [];
+  const sorts: string[] = [];
+  /** What the stand-in model answers for a change, by the title it reads in the prompt. One that throws fails the call. */
+  const decisions = new Map<string, () => unknown>();
+  /** Every write-up the stand-in model was asked for, and what it answers for a feature, by the name it reads in the prompt. */
+  const writeUps: string[] = [];
+  const docsFor = new Map<string, () => unknown>();
+
+  // GitHub, as the stand-in holds it.
+  const now = Date.now();
+  const ago = (days: number) => new Date(now - days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  interface Pull {
+    number: number;
+    title: string;
+    merged_at: string | null;
+    updated_at: string;
+    merge_commit_sha?: string;
+    files: string[];
+  }
+  interface Commit {
+    sha: string;
+    message: string;
+    date: string;
+    /** The merged pull requests it belongs to. */
+    pulls: number[];
+    files: string[];
+  }
+  const pulls: Pull[] = [];
+  const commits: Commit[] = [];
+  const merged = (number: number, title: string, days: number, files: string[]) => {
+    pulls.push({ number, title, merged_at: ago(days), updated_at: ago(days), merge_commit_sha: `merge${number}`, files });
+    commits.push({ sha: `merge${number}`, message: `${title} (#${number})`, date: ago(days), pulls: [number], files });
+  };
+  const fileOf = (filename: string) => ({ filename, status: "modified", additions: 2, deletions: 1, patch: "@@ -1 +1,2 @@\n-old\n+new\n+more" });
+  const commitOf = (c: Commit) => ({ sha: c.sha, html_url: `https://github.com/acme/shop/commit/${c.sha}`, commit: { message: c.message, author: { name: "Ada", date: c.date }, committer: { date: c.date } } });
+  const github = (path: string, query: URLSearchParams): unknown => {
+    const page = (items: unknown[]) => items.slice((Number(query.get("page") ?? 1) - 1) * 100, Number(query.get("page") ?? 1) * 100);
+    const repo = "/repos/acme/shop";
+    if (path === `${repo}/pulls`) return page([...pulls].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).map((p) => ({ ...p, html_url: `https://github.com/acme/shop/pull/${p.number}` })));
+    if (path === `${repo}/commits`) return page(commits.filter((c) => c.date >= (query.get("since") ?? "")).sort((a, b) => b.date.localeCompare(a.date)).map(commitOf));
+    let m = /^\/repos\/acme\/shop\/commits\/([^/]+)(\/pulls)?$/.exec(path);
+    if (m) {
+      const c = commits.find((x) => x.sha === m![1]);
+      if (!c) return undefined;
+      if (m[2]) return pulls.filter((p) => c.pulls.includes(p.number) && p.merged_at);
+      return { ...commitOf(c), files: c.files.map(fileOf), stats: { additions: 2, deletions: 1 } };
+    }
+    m = /^\/repos\/acme\/shop\/(pulls|issues)\/(\d+)(\/\w+)?$/.exec(path);
+    const pr = m ? pulls.find((p) => p.number === Number(m![2])) : undefined;
+    if (!m || !pr) return undefined;
+    if (!m[3] && m[1] === "pulls") return { ...pr, body: `Why: ${pr.title}.`, user: { login: "ada" }, head: { ref: "work" }, base: { ref: "main" }, html_url: `https://github.com/acme/shop/pull/${pr.number}` };
+    if (m[3] === "/files") return page(pr.files.map(fileOf));
+    if (m[3] === "/commits") return [{ sha: `c${pr.number}000000`, commit: { author: { name: "Ada" }, message: pr.title } }];
+    if (m[3] === "/reviews" || m[3] === "/comments") return [];
+    return undefined;
+  };
+
+  const once = async (name: string, step: string, config: Record<string, unknown>) => {
+    await strut.workspace.publishWorkflowByContent(`test/${name}`, `steps:\n  - id: s\n    type: ${step}\n    config: ${JSON.stringify(config)}\n`);
+    const r = await strut.run(`test/${name}`, {}, { actor: "root", principal: "root" });
+    assert.equal(r.status, "success", JSON.stringify(r.error));
+    const out = r.output.s ?? r.output;
+    assert.notEqual(typeof out, "string", String(out));
+    return out;
+  };
+  const refused = async (name: string, step: string, config: Record<string, unknown>) => {
+    await strut.workspace.publishWorkflowByContent(`test/${name}`, `steps:\n  - id: s\n    type: ${step}\n    config: ${JSON.stringify(config)}\n`);
+    const r = await strut.run(`test/${name}`, {}, { actor: "root", principal: "root" });
+    const out = r.output?.s ?? r.output;
+    if (r.status === "success" && typeof out !== "string") assert.fail(`not refused: ${JSON.stringify(out)}`);
+    return typeof out === "string" ? out : JSON.stringify(r.error);
+  };
+  const find = async (type: string, where: Record<string, unknown> = {}) =>
+    (await once("find", "graph/find", { node_type: type, where, limit: 500 })).nodes as Array<{ ref_id: string; properties: Record<string, any> }>;
+  const index = async () => (await find("CodeIndex", { repo: SHOP }))[0]!.properties;
+  const concept = async (name: string) => (await find("Concept", { name }))[0];
+  /** The features under the repository's Concept, by name. */
+  const features = async () => {
+    const page = (await concept(NAME))!;
+    const near = (await once("children", "graph/graph-neighbors", { ref_id: page.ref_id, edge_type: ["PARENT_OF"] })) as Array<{ name: string; direction: string }>;
+    return near.filter((n) => n.direction === "forward").map((n) => n.name).sort();
+  };
+  /** The links out of a node of `type` found by `where`, each `<EDGE> <target's name or title>`, sorted. */
+  const out = async (type: string, where: Record<string, unknown>, among: string[]) => {
+    const [source] = await find(type, where);
+    // One after another: `once` publishes a workflow of one name.
+    const targets: Array<{ ref_id: string; properties: Record<string, any> }> = [];
+    for (const t of among) targets.push(...(await find(t, t === "Concept" ? { name: { contains: `(${NAME})` } } : { repo: SHOP })));
+    const label = new Map(targets.map((n) => [n.ref_id, String(n.properties["name"] ?? n.properties["title"])]));
+    const { edges } = await once("edges", "graph/graph-edges", { ref_ids: [source!.ref_id], among: targets.map((n) => n.ref_id) });
+    return (edges as Array<{ source: string; target: string; edge_type: string }>).filter((e) => e.source === source!.ref_id && label.has(e.target)).map((e) => `${e.edge_type} ${label.get(e.target)}`).sort();
+  };
+  /** `features` as its schedule runs it, GitHub's address pointed at the stand-in. */
+  const run = async (params: Record<string, Record<string, unknown>> = {}) => {
+    const r = await strut.run("stadeum/code-graph/features", {}, {
+      actor: "root",
+      principal: "root",
+      paramOverrides: { "stadeum/code-graph/feature-sweep": { api, ...params["sweep"] }, "stadeum/code-graph/feature-change": { api } },
+    });
+    assert.equal(r.status, "success", JSON.stringify(r.error));
+    return r.output;
+  };
+  const setHead = async (head: string) => {
+    const [repo] = await find("Repository", { url: SHOP });
+    await once("head", "graph/edit-node", { ref_id: repo!.ref_id, node_data: { head } });
+  };
+  const titleIn = (prompt: string) => /^# (?:Pull request #\d+|Commit \w+): (.+)$/m.exec(prompt)?.[1] ?? "";
+  const featureIn = (prompt: string) => /^Feature: (.+)$/m.exec(prompt)?.[1] ?? "";
+  const writeUpOf = (name: string) => writeUps.filter((p) => featureIn(p) === name).at(-1) ?? assert.fail(`no write-up asked for ${name}`);
+  /** Each file a feature links to, by repository and path, with its importance. */
+  const weights = async (name: string) => {
+    const page = (await concept(name))!;
+    const r = await once("importance", "graph/query", { cypher: "MATCH (c:Node)-[e:MODIFIES]->(f:Node) WHERE c.ref_id = $ref RETURN f.repo AS repo, f.path AS path, e.importance AS importance ORDER BY path", params: { ref: page.ref_id } });
+    return r.rows.map((row: any) => [row.repo === SHOP ? row.path : `${row.repo} ${row.path}`, Number(row.importance)]);
+  };
+
+  before(async () => {
+    delete process.env["STRUT_API_KEY"];
+    // The person's GitHub token, as strut hands it to a step of a package that says `requires.git`: never sent to this stand-in, which is not GitHub's own API.
+    process.env["GITHUB_TOKEN"] = "stand-in-token";
+    server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      requests.push(`${url.pathname}${url.search}`);
+      auths.push(String(req.headers["authorization"] ?? ""));
+      const body = github(url.pathname, url.searchParams);
+      res.writeHead(body === undefined ? 404 : 200, { "content-type": "application/json" });
+      res.end(JSON.stringify(body ?? { message: "Not Found" }));
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    answerers.push((text) => {
+      if (text.includes("List the repository's features:")) {
+        lists.push(text);
+        if (failLists > 0) {
+          failLists--;
+          throw new Error("the model is down");
+        }
+        return finalAnswer({
+          features: [
+            { name: "Shopping Cart", description: "People put things in a cart and see the total.", docs: "The cart: `src/cart.ts`.", files: ["src/cart.ts", "./src/checkout.ts", "src/gone.ts"] },
+            // Someone else's Concept has this name already.
+            { name: "Search (acme/shop)", description: "People find things.", docs: "Search.", files: ["src/search.ts"] },
+          ],
+        });
+      }
+      if (text.includes("this feature's write-up from its history")) {
+        writeUps.push(text);
+        const answer = docsFor.get(featureIn(text));
+        return answer ? answer() : { docs: `About ${featureIn(text)}.` };
+      }
+      if (!text.includes("Sort this change into the repository's features.")) return undefined;
+      sorts.push(text);
+      const decide = decisions.get(titleIn(text));
+      if (!decide) throw new Error(`the stand-in has no decision for "${titleIn(text)}"`);
+      return decide();
+    });
+    root = await mkdtemp(join(tmpdir(), "strut-code-graph-features-"));
+    // The repository on this machine: git reads it in place of github.com, the way strut's own git tests give git a machine of its own.
+    const shop = join(root, "shop");
+    await mkdir(join(shop, "src"), { recursive: true });
+    for (const name of ["cart", "checkout", "gift", "search"]) await writeFile(join(shop, "src", `${name}.ts`), `export const ${name} = 1;\n`);
+    git(root, "init", "--quiet", "--initial-branch=main", shop);
+    git(shop, "add", "-A");
+    git(shop, "commit", "--quiet", "-m", "shop");
+    const { runProcess } = await from<any>("shell.ts");
+    const shell = (req: { cmd: string; args?: string[] }) => {
+      if (req.cmd !== "git") return runProcess(req);
+      gitCalls.push((req.args ?? []).join(" "));
+      return runProcess({ ...req, args: ["-c", `url.${pathToFileURL(shop).href}.insteadOf=${SHOP}`, ...(req.args ?? [])] });
+    };
+    strut = await startStrut(root, { shell });
+    // The box's repository, its index and its Concept, as stadeum/code, `check` and Document leave them.
+    await once("schema", "graph/create-schema", { type: "Repository", attributes: { url: "string", name: "string", head: "?string" }, key_spec: "url", title_key: "name" });
+    await once("repo", "graph/create-node", { node_type: "Repository", node_data: { url: SHOP, name: "shop", head: "h1" } });
+    await once("index-on", "stadeum/code-graph/settings", { repository: SHOP, index: true });
+    const [idx] = await find("CodeIndex", { repo: SHOP });
+    await once("indexed", "graph/edit-node", { ref_id: idx!.ref_id, node_data: { commit: "h1" } });
+    for (const [path, description] of [
+      ["src/cart.ts", "Holds the cart's items and its total."],
+      ["src/checkout.ts", "Takes the payment for a cart."],
+      ["src/gift.ts", "Redeems gift cards."],
+      ["src/search.ts", "Ranks the things for a query."],
+    ]) {
+      await once("file", "graph/create-node", { node_type: "CodeFile", node_data: { code_id: codeId(SHOP, `File:${path}`), repo: SHOP, path, name: path.split("/").pop(), hash: "h", description } });
+    }
+    // Another repository's file of the same path: never linked to this one's features.
+    await once("other", "graph/create-node", { node_type: "CodeFile", node_data: { code_id: codeId("https://github.com/acme/other", "File:src/cart.ts"), repo: "https://github.com/acme/other", path: "src/cart.ts", name: "cart.ts", hash: "h" } });
+    await once("page", "graph/create-node", { node_type: "Concept", node_data: { name: NAME, description: "A small shop on the web", docs: "Sells things to people." } });
+    await once("theirs", "graph/create-node", { node_type: "Concept", node_data: { name: "Search (acme/shop)", description: "Someone's own notes on search" } });
+    // Two merged in the last ten days, and one of them at the same second as upkeep; one merged long ago; one never merged; one commit straight to main.
+    merged(5, "Old checkout", 20, ["src/checkout.ts"]);
+    // Inside the workflow's 10 days, outside the 7 a person chooses below: never read.
+    merged(12, "Before the lookback", 8, ["src/cart.ts"]);
+    merged(1, "Add a cart", 3, ["src/cart.ts", "src/missing.ts"]);
+    merged(2, "Gift cards", 2, ["src/gift.ts", "src/cart.ts"]);
+    merged(3, "chore: bump deps", 2, ["package.json"]);
+    pulls.push({ number: 4, title: "Abandoned", merged_at: null, updated_at: ago(1), files: ["src/x.ts"] });
+    commits.push({ sha: "d1", message: "Fix the search ranking\n\nTitles first.", date: ago(1), pulls: [], files: ["src/search.ts"] });
+    decisions.set("Add a cart", () => ({ actions: ["add"], existing: ["shopping-cart"], create: [], update: [], themes: ["cart"], summary: "Adds a cart.", reasoning: "The cart." }));
+    decisions.set("Gift cards", () => ({
+      actions: ["create", "add"],
+      existing: ["shopping-cart"],
+      create: [{ name: "Gift Cards", description: "People pay with gift cards." }],
+      update: [{ id: "shopping-cart", description: "People put things in a cart, pay with gift cards and see the total." }],
+      themes: ["payments", "cart"],
+      summary: "Adds gift cards.",
+      reasoning: "A new way to pay.",
+      declarations: [{ file: "src/gift.ts", names: ["redeem"] }],
+    }));
+    decisions.set("Fix the search ranking", () => ({ actions: ["ignore"], existing: [], create: [], update: [], themes: ["ranking"], summary: "Ranks titles first.", reasoning: "No feature of its own." }));
+    docsFor.set("Shopping Cart", () => ({ docs: "The cart: `src/cart.ts`. Gift cards pay for it: `src/gift.ts`." }));
+    docsFor.set("Gift Cards", () => ({ docs: "Gift cards, redeemed in `src/gift.ts`." }));
+  });
+
+  after(async () => {
+    await strut?.close?.();
+    server?.close();
+    delete process.env["GITHUB_TOKEN"];
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  it("installs the switch's workflows and their schedule, and reads pull requests without sending strut's token for GitHub to another address", async () => {
+    const { packages } = await (await strut.app.request("/packages")).json();
+    const pkg = packages.find((p: any) => p.package === "stadeum/code-graph");
+    assert.equal(pkg?.version, "0.8.0");
+    const { automations } = await (await strut.app.request("/automations")).json();
+    assert.ok(automations.some((a: any) => a.package === "stadeum/code-graph" && a.workflow === "stadeum/code-graph/features"), JSON.stringify(automations.map((a: any) => a.workflow)));
+    for (const name of ["features", "feature-sweep", "feature-change"]) assert.ok(await strut.workspace.getWorkflowMetadata(`stadeum/code-graph/${name}`), name);
+  });
+
+  it("does nothing while Features is off: no model, and no GitHub", async () => {
+    const r = await once("status", "stadeum/code-graph/indexes", {});
+    const s = r.repositories.find((x: any) => x.url === SHOP);
+    assert.equal(s.features, false, "off until a person turns it on");
+    await run();
+    assert.deepEqual({ requests: requests.length, lists: lists.length, sorts: sorts.length }, { requests: 0, lists: 0, sorts: 0 });
+  });
+
+  it("turns Features on only with the index, and Document with it", async () => {
+    await once("off", "stadeum/code-graph/settings", { repository: SHOP, index: false });
+    assert.match(await refused("refused", "stadeum/code-graph/settings", { repository: SHOP, features: true }), /turn its index on to map its features/);
+    await once("on", "stadeum/code-graph/settings", { repository: SHOP, index: true });
+    const on = await once("features-on", "stadeum/code-graph/settings", { repository: SHOP, features: true, lookback_days: 7, feature_detail: "more" });
+    assert.deepEqual(
+      { index: on.index, document: on.document, features: on.features, lookback_days: on.lookback_days, feature_detail: on.feature_detail },
+      { index: true, document: true, features: true, lookback_days: 7, feature_detail: "more" },
+    );
+    // Changed, and put back to its default.
+    assert.equal((await once("fewer", "stadeum/code-graph/settings", { repository: SHOP, feature_detail: "fewer" })).feature_detail, "fewer");
+    const back = await once("by-size", "stadeum/code-graph/settings", { repository: SHOP, feature_detail: null });
+    assert.deepEqual({ detail: back.feature_detail, lookback: back.lookback_days, features: back.features }, { detail: undefined, lookback: 7, features: true });
+    assert.match(await refused("bad-detail", "stadeum/code-graph/settings", { repository: SHOP, feature_detail: "lots" }), /fewer|more|invalid/i);
+    await once("fewer-again", "stadeum/code-graph/settings", { repository: SHOP, feature_detail: "fewer" });
+    const r = (await once("status", "stadeum/code-graph/indexes", {})).repositories.find((x: any) => x.url === SHOP);
+    assert.deepEqual({ lookback_days: r.lookback_days, feature_detail: r.feature_detail }, { lookback_days: 7, feature_detail: "fewer" });
+  });
+
+  it("tries a first list's agent once more when it fails, then waits: the run goes on, and nothing is listed", async () => {
+    failLists = 100;
+    const asked = lists.length;
+    await run();
+    assert.ok(lists.length - asked >= 2, `tried again: ${lists.length - asked} calls`);
+    assert.deepEqual(await features(), []);
+    const idx = await index();
+    assert.deepEqual({ swept: idx["swept"] ?? undefined, head: idx["swept_head"] }, { swept: undefined, head: "h1" }, "waits for its head to move");
+    const seen = lists.length;
+    await run();
+    assert.equal(lists.length, seen, "not asked again at the same head");
+    // Turned off and on again, it is due at once.
+    await once("off-again", "stadeum/code-graph/settings", { repository: SHOP, features: false });
+    await once("on-again", "stadeum/code-graph/settings", { repository: SHOP, features: true });
+    failLists = 0;
+  });
+
+  it("lists the features once, under the repository's Concept, linked to the files the list named, then sorts each change since, oldest first", async () => {
+    const asked = lists.length;
+    const checkouts = gitCalls.length;
+    await run();
+    assert.equal(lists.length - asked, 1, "one first list");
+    const list = lists.at(-1)!;
+    assert.match(list, /You are a software architect analyzing a codebase to identify its core\nfeatures\. Your working directory is a checkout of the repository\./, "the Finding Features Concept's words, as the agent's system");
+    assert.match(list, /read its key\nfiles: the README, entry points, route definitions, the main modules\./, "how to explore the checkout");
+    assert.match(list, /^It is a small repository: 4 files in its code index\. Aim for 1 to 3 features \(fewer than its size alone would give, as a person chose\)\.$/m);
+    assert.ok(gitCalls.slice(checkouts).some((c) => / worktree add .*\/shop /.test(c)), "the agent's working directory, a checkout of the repository");
+    assert.ok(gitCalls.some((c) => c.includes(SHOP)), "read from its address, which git here reads from the copy on this machine");
+    assert.match(list, /<concept>\nA small shop on the web\n\nSells things to people\.\n<\/concept>/);
+    assert.match(list, /^src\/cart\.ts — Holds the cart's items and its total\.$/m);
+
+    assert.deepEqual(await features(), ["Gift Cards (acme/shop)", "Shopping Cart (acme/shop)"], "Search is someone else's Concept: not taken over");
+    assert.equal((await concept("Search (acme/shop)"))!.properties["description"], "Someone's own notes on search");
+    const cart = (await concept("Shopping Cart (acme/shop)"))!;
+    assert.equal(cart.properties["docs"], "The cart: `src/cart.ts`. Gift cards pay for it: `src/gift.ts`.", "written up again from its history");
+    assert.equal(cart.properties["description"], "People put things in a cart, pay with gift cards and see the total.", "changed by the change that needed it");
+    assert.equal(cart.properties["unique_source_id"] ?? undefined, undefined, "no stamp strut would read as a page from git");
+    assert.deepEqual(await out("Concept", { name: "Shopping Cart (acme/shop)" }, ["CodeFile"]), ["MODIFIES cart.ts", "MODIFIES checkout.ts", "MODIFIES gift.ts"], "the files its list named and its changes touched; a path not in the index is passed by");
+    assert.deepEqual(await weights("Shopping Cart (acme/shop)"), [["src/cart.ts", 1], ["src/checkout.ts", 1], ["src/gift.ts", 0.75]], "its list's files are 1; gift.ts, in one of its two changes and named in its write-up, 0.5 + 0.5 × 0.5; by this repository's paths only");
+    assert.deepEqual(await weights("Gift Cards (acme/shop)"), [["src/cart.ts", 0.49], ["src/gift.ts", 1]], "both in its one change; only gift.ts named in its write-up");
+
+    // A write-up for each feature a change touched, from its history; the first list's from its own words, a new one from nothing.
+    assert.deepEqual(writeUps.map(featureIn).sort(), ["Gift Cards", "Shopping Cart"], "one call each, and none for a feature no change touched");
+    const cartUp = writeUpOf("Shopping Cart");
+    assert.match(cartUp, /You are writing SUCCINCT documentation for one feature/, "the Feature Docs Concept's words");
+    assert.match(cartUp, /^Repository: acme\/shop\nFeature: Shopping Cart\nDescription: People put things in a cart, pay with gift cards and see the total\.\nChanges in its history: 2 \(2 pull requests, 0 commits\)$/m);
+    assert.match(cartUp, /## Its write-up now\n\nThe cart: `src\/cart\.ts`\.\n/);
+    assert.match(cartUp, /### Pull request #1: Add a cart\n\*\*Merged\*\*: \S+\n\*\*Summary\*\*: Adds a cart\.\n\*\*Files changed\*\*: src\/cart\.ts, src\/missing\.ts\n\n### Pull request #2: Gift cards\n[\s\S]*\*\*New declarations\*\*: src\/gift\.ts: redeem/);
+    assert.match(cartUp, /Update this feature's write-up from its history, or answer `unchanged: true` when it still holds\.$/);
+    assert.match(writeUpOf("Gift Cards"), /Write this feature's write-up from its history\.$/);
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["docs"], "Gift cards, redeemed in `src/gift.ts`.");
+
+    // Oldest first, one call each; upkeep with none; the one at the same second after it, by number.
+    assert.deepEqual(sorts.map(titleIn), ["Add a cart", "Gift cards", "Fix the search ranking"]);
+    assert.match(sorts[0]!, /You are a software historian reading a codebase's history in order\./);
+    const last = (await readFile(join(HERE, "concepts", "Sorting Changes.md"), "utf8")).trim().split("\n").at(-1)!;
+    assert.ok(sorts[0]!.includes(last), "the Sorting Changes Concept arrives whole");
+    assert.match(sorts[0]!, /- \*\*Shopping Cart\*\* \(`shopping-cart`\): People put things in a cart and see the total\. \[0 changes\]/);
+    assert.match(sorts[0]!, /```diff\n@@ -1 \+1,2 @@\n-old\n\+new\n\+more\n```/, "the change's patches");
+    assert.match(sorts[1]!, /\(`shopping-cart`\): People put things in a cart and see the total\. \[1 change\]/, "the features as the change before left them");
+    assert.match(sorts[1]!, /newest first\)\n\ncart\n/);
+    assert.match(sorts[2]!, /^# Commit d1: Fix the search ranking$/m);
+
+    const changes = await find("CodeChange", { repo: SHOP });
+    assert.deepEqual(changes.map((c) => `${c.properties["kind"]} ${c.properties["number"] ?? c.properties["sha"]} ${c.properties["title"]}`).sort(), [
+      "commit d1 Fix the search ranking",
+      "pull_request 1 Add a cart",
+      "pull_request 2 Gift cards",
+      "pull_request 3 chore: bump deps",
+    ]);
+    const chore = changes.find((c) => Number(c.properties["number"]) === 3)!;
+    assert.equal(chore.properties["skipped"], "^chore:");
+    const gift = changes.find((c) => Number(c.properties["number"]) === 2)!;
+    assert.equal(gift.properties["summary"], "Adds gift cards.");
+    assert.deepEqual(gift.properties["files"], ["src/gift.ts", "src/cart.ts"]);
+    assert.deepEqual(gift.properties["declarations"], ["src/gift.ts: redeem"]);
+    assert.deepEqual(await out("CodeChange", { repo: SHOP, number: 2 }, ["Concept", "CodeFile"]), ["MODIFIES cart.ts", "MODIFIES gift.ts", "TOUCHES Gift Cards (acme/shop)", "TOUCHES Shopping Cart (acme/shop)"]);
+    assert.deepEqual(await out("CodeChange", { repo: SHOP, number: 1 }, ["Concept", "CodeFile"]), ["MODIFIES cart.ts", "TOUCHES Shopping Cart (acme/shop)"], "a file not in the index is passed by");
+    assert.deepEqual(await out("CodeChange", { repo: SHOP, sha: "d1" }, ["Concept", "CodeFile"]), ["MODIFIES search.ts"]);
+
+    const idx = await index();
+    const hashes = stamps(idx["feature_text"]);
+    for (const name of ["Shopping Cart (acme/shop)", "Gift Cards (acme/shop)"]) assert.equal(hashes.get(name), textOf((await concept(name))!), `${name}'s write-up is the sweep's: its hash kept`);
+    assert.deepEqual(idx["feature_files"], ["Shopping Cart (acme/shop)@src/cart.ts", "Shopping Cart (acme/shop)@src/checkout.ts"], "its first list's files the index holds, kept for when it is rebuilt");
+    assert.equal(idx["swept"], new Date(ago(1)).toISOString(), "read up to the newest change");
+    assert.equal(idx["swept_head"], "h1");
+    assert.equal(idx["changes_left"] ?? undefined, undefined);
+    assert.deepEqual(idx["themes"], ["payments", "cart", "ranking"]);
+    const r = (await once("status", "stadeum/code-graph/indexes", {})).repositories.find((x: any) => x.url === SHOP);
+    assert.deepEqual({ features: r.features, feature_count: r.feature_count, swept: r.swept, changes_left: r.changes_left }, { features: true, feature_count: 2, swept: idx["swept"], changes_left: undefined });
+    assert.ok(auths.length && auths.every((a) => a === ""), `the run's token for github.com goes to GitHub's own API only, not this stand-in: ${[...new Set(auths)].join(", ")}`);
+    assert.ok(!requests.some((r) => r.includes("/pulls?") && r.includes("page=2")), "one page of pull requests");
+    assert.ok(!requests.some((r) => r.startsWith("/repos/acme/shop/pulls/3")), "upkeep is not read");
+  });
+
+  it("calls no model and no GitHub when nothing new has merged", async () => {
+    const seen = { requests: requests.length, lists: lists.length, sorts: sorts.length };
+    await run();
+    assert.deepEqual({ requests: requests.length, lists: lists.length, sorts: sorts.length }, seen);
+  });
+
+  it("writes nothing when the model says a feature's write-up still holds", async () => {
+    merged(10, "Cart badge", 0, ["src/cart.ts"]);
+    decisions.set("Cart badge", () => ({ actions: ["add"], existing: ["shopping-cart"], create: [], update: [], themes: [], summary: "Shows a badge.", reasoning: "r" }));
+    docsFor.set("Shopping Cart", () => ({ unchanged: true }));
+    const was = (await concept("Shopping Cart (acme/shop)"))!;
+    const kept = (await index())["feature_text"];
+    const asked = writeUps.length;
+    await setHead("h1b");
+    await run();
+    assert.equal(writeUps.length, asked + 1, "one write-up asked for");
+    assert.match(writeUpOf("Shopping Cart"), /Changes in its history: 3 [\s\S]*### Pull request #10: Cart badge/);
+    const now = (await concept("Shopping Cart (acme/shop)"))!;
+    assert.deepEqual({ docs: now.properties["docs"], description: now.properties["description"] }, { docs: was.properties["docs"], description: was.properties["description"] });
+    assert.deepEqual((await index())["feature_text"], kept);
+    docsFor.set("Shopping Cart", () => ({ docs: "The cart: `src/cart.ts`. Gift cards pay for it: `src/gift.ts`." }));
+  });
+
+  it("sorts a new pull request with one call, and leaves a feature someone edited as they wrote it", async () => {
+    const gift = (await concept("Gift Cards (acme/shop)"))!;
+    await once("hand-edit", "graph/edit-node", { ref_id: gift.ref_id, node_data: { description: "Gift cards, as our team says it" } });
+    merged(6, "Gift card balance", 0, ["src/gift.ts"]);
+    decisions.set("Gift card balance", () => ({ actions: ["add"], existing: ["gift-cards"], create: [], update: [{ id: "gift-cards", description: "People pay with gift cards and see their balance." }], themes: [], summary: "Shows a balance.", reasoning: "r" }));
+    await setHead("h2");
+    const seen = { lists: lists.length, sorts: sorts.length, writeUps: writeUps.length };
+    await run();
+    assert.deepEqual({ lists: lists.length - seen.lists, sorts: sorts.length - seen.sorts }, { lists: 0, sorts: 1 }, "one sorting call, and no first list again");
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["description"], "Gift cards, as our team says it");
+    assert.deepEqual(await out("CodeChange", { repo: SHOP, number: 6 }, ["Concept"]), ["TOUCHES Gift Cards (acme/shop)"], "its history still grows");
+    assert.equal(writeUps.length - seen.writeUps, 0, "no write-up asked for a feature someone edited");
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["docs"], "Gift cards, redeemed in `src/gift.ts`.");
+    // Edited while its write-up was being written: left as they wrote it, and said so.
+    const late = await once("late", "stadeum/code-graph/summaries", { url: SHOP, asked: [{ name: "Gift Cards (acme/shop)" }], answers: [{ docs: "Not theirs." }] });
+    assert.deepEqual({ written: late.written, edited: late.edited }, { written: [], edited: ["Gift Cards (acme/shop)"] });
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["docs"], "Gift cards, redeemed in `src/gift.ts`.");
+    assert.equal((await index())["swept_head"], "h2");
+  });
+
+  it("stops at a change whose call failed, and reads it again first at the next run; leaves out a write-up whose call failed", async () => {
+    merged(7, "Breaks the model", 0, ["src/cart.ts"]);
+    merged(8, "After the break", 0, ["src/cart.ts"]);
+    pulls.find((p) => p.number === 8)!.merged_at = pulls.find((p) => p.number === 8)!.updated_at = new Date(Date.parse(pulls.find((p) => p.number === 7)!.merged_at!) + 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    decisions.set("Breaks the model", () => {
+      throw new Error("the model is down");
+    });
+    decisions.set("After the break", () => ({ actions: ["add"], existing: ["shopping-cart"], create: [], update: [], themes: [], summary: "More cart.", reasoning: "r" }));
+    await setHead("h3");
+    const seen = sorts.length;
+    await run();
+    assert.deepEqual(sorts.slice(seen).map(titleIn), ["Breaks the model", "Breaks the model"], "tried twice, and the change after it not asked about");
+    assert.equal((await find("CodeChange", { repo: SHOP, number: 7 })).length, 0);
+    let idx = await index();
+    assert.equal(Number(idx["changes_left"]), 2);
+    assert.equal(idx["swept_head"], "h2", "not swept at this head");
+    // The model is back: the next run, at the same head, reads both, one a run.
+    decisions.set("Breaks the model", () => ({ actions: ["ignore"], existing: [], create: [], update: [], themes: [], summary: "Nothing for people.", reasoning: "r" }));
+    await run({ sweep: { max_changes: 1 } });
+    idx = await index();
+    assert.deepEqual({ left: Number(idx["changes_left"]), head: idx["swept_head"] }, { left: 1, head: "h2" });
+    assert.equal(titleIn(sorts.at(-1)!), "Breaks the model");
+    // A write-up's call that fails is tried once more, then left out: the run goes on.
+    const docs = (await concept("Shopping Cart (acme/shop)"))!.properties["docs"];
+    const asked = writeUps.length;
+    docsFor.set("Shopping Cart", () => {
+      throw new Error("the model is down");
+    });
+    await run();
+    assert.equal(writeUps.length - asked, 2, "tried twice");
+    assert.equal((await concept("Shopping Cart (acme/shop)"))!.properties["docs"], docs, "its write-up stays as it was");
+    docsFor.set("Shopping Cart", () => ({ docs: "The cart: `src/cart.ts`. Gift cards pay for it: `src/gift.ts`." }));
+    idx = await index();
+    assert.deepEqual({ left: idx["changes_left"] ?? undefined, head: idx["swept_head"] }, { left: undefined, head: "h3" });
+    assert.equal(titleIn(sorts.at(-1)!), "After the break");
+    assert.equal((await find("CodeChange", { repo: SHOP })).length, 8);
+  });
+
+  it("puts every link back after the index is rebuilt from nothing: by repository and path, weighed as before", async () => {
+    const before = { cart: await weights("Shopping Cart (acme/shop)"), gift: await weights("Gift Cards (acme/shop)"), change: await out("CodeChange", { repo: SHOP, number: 2 }, ["Concept", "CodeFile"]) };
+    // The index taken out and written again: each file a new node, with no links.
+    for (const f of await find("CodeFile", { repo: SHOP })) {
+      await once("erase", "graph/delete-node", { ref_id: f.ref_id, reason: "index rebuilt" });
+      const { code_id, repo, path, name, hash, description } = f.properties;
+      await once("rewrite", "graph/create-node", { node_type: "CodeFile", node_data: { code_id, repo, path, name, hash, description } });
+    }
+    assert.deepEqual(await weights("Shopping Cart (acme/shop)"), [], "the links went with the old files");
+    await setHead("h3b");
+    const seen = { sorts: sorts.length, writeUps: writeUps.length };
+    await run();
+    assert.deepEqual({ sorts: sorts.length, writeUps: writeUps.length }, seen, "nothing new to sort or write up");
+    assert.deepEqual(await weights("Shopping Cart (acme/shop)"), before.cart);
+    assert.deepEqual(before.cart, [["src/cart.ts", 1], ["src/checkout.ts", 1], ["src/gift.ts", 0.625]], "gift.ts in one of its four changes, and named in its write-up");
+    assert.deepEqual(await weights("Gift Cards (acme/shop)"), before.gift);
+    assert.deepEqual(await out("CodeChange", { repo: SHOP, number: 2 }, ["Concept", "CodeFile"]), before.change);
+  });
+
+  it("stops when Features is turned off, and goes off with the index", async () => {
+    const off = await once("features-off", "stadeum/code-graph/settings", { repository: SHOP, features: false });
+    assert.deepEqual({ features: off.features, document: off.document }, { features: false, document: true });
+    merged(9, "While off", 0, ["src/cart.ts"]);
+    await setHead("h4");
+    const seen = { requests: requests.length, sorts: sorts.length };
+    await run();
+    assert.deepEqual({ requests: requests.length, sorts: sorts.length }, seen, "nothing read, nothing asked");
+    assert.deepEqual(await features(), ["Gift Cards (acme/shop)", "Shopping Cart (acme/shop)"], "the features stay");
+    await once("features-on-again", "stadeum/code-graph/settings", { repository: SHOP, features: true });
+    const idx = await once("index-off", "stadeum/code-graph/settings", { repository: SHOP, index: false });
+    assert.deepEqual({ index: idx.index, features: idx.features }, { index: false, features: false });
+  });
+
+  it("keeps a repository's features, changes and where its sweep had come when only its index is turned off", async () => {
+    const kept = await index();
+    // As `check` hands it on once the index is off.
+    const gone = await once("index-forget", "stadeum/code-graph/forget", { url: SHOP });
+    assert.deepEqual({ features: gone.features, changes: gone.changes }, { features: undefined, changes: undefined });
+    assert.deepEqual(await features(), ["Gift Cards (acme/shop)", "Shopping Cart (acme/shop)"]);
+    assert.equal((await find("CodeChange", { repo: SHOP })).length, 8);
+    const idx = await index();
+    for (const k of ["feature_text", "feature_files", "swept", "swept_ids", "themes"]) assert.deepEqual(idx[k], kept[k], k);
+    assert.equal(idx["commit"] ?? undefined, undefined, "its index is gone");
+  });
+
+  it("takes a repository's features and changes with it when it leaves the box, except a feature someone edited", async () => {
+    assert.ok(await concept("Shopping Cart (acme/shop)"));
+    const [repo] = await find("Repository", { url: SHOP });
+    await once("leave", "graph/delete-node", { ref_id: repo!.ref_id, reason: "left its last workspace" });
+    for (let i = 0; i < 400 && (await find("CodeIndex", { repo: SHOP })).length; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal((await find("CodeIndex", { repo: SHOP })).length, 0, "its CodeIndex is gone");
+    assert.equal(await concept("Shopping Cart (acme/shop)"), undefined, "its feature goes with it");
+    assert.equal((await concept("Gift Cards (acme/shop)"))!.properties["description"], "Gift cards, as our team says it", "someone's edit stays");
+    assert.equal((await concept("Search (acme/shop)"))!.properties["description"], "Someone's own notes on search", "never its own");
+    assert.equal((await find("CodeChange", { repo: SHOP })).length, 0, "its changes go with it");
   });
 });

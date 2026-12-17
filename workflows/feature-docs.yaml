@@ -1,0 +1,31 @@
+description: Write one feature's write-up from its history, or say it still holds.
+input:
+  prompt:
+    type: string
+    description: The write-up's prompt, as summary-prompts builds it
+params:
+  # The model that writes a write-up: any name strut's llm step takes.
+  model: sonnet
+steps:
+  # A workflow of its own, so the call's retry and onError apply: strut runs
+  # neither for a bare foreach body. A call that fails twice is logged and
+  # left out: its feature waits for its next change.
+  - id: ask
+    type: llm
+    config:
+      prompt: "{{ input.prompt }}"
+      model: "{{ params.model }}"
+      schema:
+        type: object
+        properties:
+          docs: { type: string }
+          unchanged: { type: boolean }
+        additionalProperties: false
+    options:
+      retry: { max: 1, delayMs: 2000 }
+      onError:
+        id: failed
+        type: log
+        config:
+          level: warn
+          message: "A write-up's call failed: {{ $error.message }}"
