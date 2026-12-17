@@ -109,7 +109,7 @@ function shipsOf(p: Record<string, unknown>): string {
 }
 
 /** The Concepts of these names, by name. */
-async function concepts(ctx: Ctx, names: string[]): Promise<Map<string, Found>> {
+export async function concepts(ctx: Ctx, names: string[]): Promise<Map<string, Found>> {
   const out = new Map<string, Found>();
   for (const some of chunks([...new Set(names)], 500)) {
     const { nodes } = await graph<{ nodes: Found[] }>(ctx, "find", { node_type: CONCEPT, where: { name: { in: some } }, limit: 500 });
@@ -149,7 +149,7 @@ async function boxOf(ctx: Ctx): Promise<Box> {
 }
 
 /** A hash of a Concept's text as the graph holds it. */
-const textOf = (page: Found) => hashOf(`${text(page.properties["description"]) ?? ""}\n${text(page.properties["docs"]) ?? ""}`);
+export const textOf = (page: Found) => hashOf(`${text(page.properties["description"]) ?? ""}\n${text(page.properties["docs"]) ?? ""}`);
 
 /** This package wrote the Concept and nobody has changed it since. */
 const ours = (page: Found, index: Index | undefined) => !!index?.documentText && textOf(page) === index.documentText;
@@ -331,7 +331,7 @@ export interface Written {
 }
 
 /** One line, as a description is. */
-const line = (s: unknown) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "");
+export const line = (s: unknown) => (typeof s === "string" ? s.replace(/\s+/g, " ").trim() : "");
 
 /**
  * Write each answer, `{ description, docs }`, as its repository's Concept:

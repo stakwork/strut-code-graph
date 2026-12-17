@@ -1,0 +1,33 @@
+description: Read a repo's merged pull requests and commits since the last one read, oldest first, and sort each into its features.
+input:
+  url:
+    type: string
+    description: The repository's url
+params:
+  # The most changes one run reads: the rest wait for the next run.
+  max_changes: 50
+  # GitHub's REST API.
+  api: https://api.github.com
+steps:
+  - id: changes
+    type: changes
+    config:
+      url: "{{ input.url }}"
+      api: "{{ params.api }}"
+      max_changes: "{{ params.max_changes }}"
+  # One at a time, oldest first: each decision reads the features as the
+  # one before left them. One whose call failed stops the rest: each waits
+  # for the change before it to be read.
+  - id: sort
+    type: foreach
+    config:
+      items: "{{ changes.changes }}"
+      concurrency: 1
+      body:
+        id: change
+        type: subflow
+        config:
+          workflow: feature-change
+          input:
+            url: "{{ input.url }}"
+            change: "{{ $current }}"

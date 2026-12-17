@@ -7,8 +7,8 @@ import { status } from "./_status.js";
 export default defineStep({
   type: "stadeum/code-graph/indexes",
   description:
-    "Each of the box's repositories' code index, or the ones named: whether it is documented, indexed and described, its Concept, the commit the index is of and what it holds, " +
-    "a pass that failed, the commit its descriptions are of, and what describing it costs. `problem` says why this server indexes nothing (no stakgraph).",
+    "Each of the box's repositories' code index, or the ones named: whether it is documented, indexed and described and its features mapped, its Concept, the commit the index is of and what it holds, " +
+    "a pass that failed, the commit its descriptions are of, what describing it costs, and how many features it has, how far their sweep has read and what they cost. `problem` says why this server indexes nothing (no stakgraph).",
   effect: "read",
   input: z.object({
     repositories: z.array(z.string()).optional().describe("The repositories' urls. None: every one"),

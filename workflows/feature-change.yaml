@@ -1,0 +1,109 @@
+description: Sort one merged pull request or commit into its repo's features.
+input:
+  url:
+    type: string
+    description: The repository's url
+  change:
+    type: json
+    description: One change, as the changes step lists it
+params:
+  # The model that sorts a change: any name strut's llm step takes.
+  model: sonnet
+  # Upkeep, passed by with no model call: a title that matches one, case-blind.
+  skip: ["^bump", "^chore:", "dependabot", "^docs:", "typo", "^ci:"]
+  # GitHub's REST API.
+  api: https://api.github.com
+steps:
+  # How a change is sorted: a Concept, so it is changed with no release. It
+  # is longer than a Concept's default read, so it is read whole.
+  - id: page
+    type: context/concept
+    config:
+      name: Sorting Changes
+      tool: ""
+      max: 20000
+  - id: prompt
+    type: change-prompt
+    config:
+      url: "{{ input.url }}"
+      change: "{{ input.change }}"
+      instructions: "{{ page.text }}"
+      api: "{{ params.api }}"
+      skip: "{{ params.skip }}"
+  # One call, or none: for a change read already, waiting, or upkeep. A
+  # call that fails twice is logged, and the sweep stops at this change.
+  - id: asking
+    type: if
+    config:
+      cond: "{{ prompt.prompts.length > 0 }}"
+  - id: ask
+    type: llm
+    depends: asking
+    when: true
+    config:
+      prompt: "{{ prompt.prompts[0] }}"
+      model: "{{ params.model }}"
+      schema:
+        type: object
+        properties:
+          actions:
+            type: array
+            items: { type: string, enum: [add, create, ignore] }
+          existing:
+            type: array
+            items: { type: string }
+          create:
+            type: array
+            items:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+              required: [name, description]
+              additionalProperties: false
+          update:
+            type: array
+            items:
+              type: object
+              properties:
+                id: { type: string }
+                description: { type: string }
+              required: [id, description]
+              additionalProperties: false
+          themes:
+            type: array
+            items: { type: string }
+          summary: { type: string }
+          reasoning: { type: string }
+          declarations:
+            type: array
+            items:
+              type: object
+              properties:
+                file: { type: string }
+                names:
+                  type: array
+                  items: { type: string }
+              required: [file, names]
+              additionalProperties: false
+        required: [actions, existing, create, update, themes, summary, reasoning]
+        additionalProperties: false
+    options:
+      retry: { max: 1, delayMs: 2000 }
+      onError:
+        id: failed
+        type: log
+        config:
+          level: warn
+          message: "A change's call failed: {{ $error.message }}"
+  - id: apply
+    type: apply
+    depends: [prompt, ask]
+    config:
+      url: "{{ input.url }}"
+      change: "{{ input.change }}"
+      features: "{{ prompt.features }}"
+      files: "{{ prompt.files }}"
+      answer: "{{ ask }}"
+      skipped: "{{ prompt.skipped }}"
+      why: "{{ prompt.why }}"

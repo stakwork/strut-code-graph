@@ -109,6 +109,9 @@ export interface Ctx {
     shell?: (req: { cmd: string; args?: string[]; cwd: string; env?: Record<string, string>; timeoutMs?: number; maxOutputChars?: number }) => Promise<ShellResult>;
     artifacts?: { dir(runId: string): Promise<string>; read?(runId: string, relPath: string): Promise<Uint8Array> };
     dataDir?: string;
+    http?: (url: string, opts?: { method?: string; headers?: Record<string, string>; query?: Record<string, string | number | boolean>; timeout?: number }) => Promise<{ status: number; ok: boolean; headers: Record<string, string>; body: unknown }>;
+    /** `git(url)`: the run's token for a repository's host, held because strut.yaml says `requires.git: true`. */
+    secrets?: { get(name: string): Promise<string | undefined>; git?(url: string): Promise<string | undefined> };
   };
 }
 
@@ -223,7 +226,24 @@ export interface Index {
   bytes?: number;
   /** What its descriptions have cost, in dollars. */
   spent?: number;
+  /** Its features are mapped as changes merge: a person turned it on. */
+  features?: boolean;
+  /** How far the features sweep has read: the time of the newest change read, and the changes read at exactly that time. */
+  swept?: string;
+  sweptIds?: string[];
+  /** The head at the last sweep that left nothing to read. */
+  sweptHead?: string;
+  /** The last themes the sweep's model tagged changes with, oldest first. */
+  themes?: string[];
+  /** Changes found and not read yet. */
+  changesLeft?: number;
+  /** What its features have cost, in dollars. */
+  featuresSpent?: number;
+  /** Each feature Concept as the sweep last wrote it: `<name>@<hash of its text>`. */
+  featureText?: string[];
 }
+
+const strings = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined);
 
 const num = (v: unknown): number | undefined => {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN;
@@ -249,6 +269,14 @@ const toIndex = (n: Found): Index => {
     describing: text(p["describing"]),
     bytes: num(p["bytes"]),
     spent: num(p["spent"]),
+    features: p["features"] === true || undefined,
+    swept: text(p["swept"]),
+    sweptIds: strings(p["swept_ids"]),
+    sweptHead: text(p["swept_head"]),
+    themes: strings(p["themes"]),
+    changesLeft: num(p["changes_left"]),
+    featuresSpent: num(p["features_spent"]),
+    featureText: strings(p["feature_text"]),
   };
   return { ref_id: n.ref_id, repo: text(p["repo"]) ?? "", ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) };
 };
@@ -259,11 +287,12 @@ export async function indexes(ctx: Ctx): Promise<Map<string, Index>> {
 }
 
 /** Write a repository's `CodeIndex`: made the first time anything is said of it. */
-export async function record(ctx: Ctx, url: string, index: Index | undefined, set: Record<string, string | number | boolean>, unset: string[]): Promise<void> {
+export async function record(ctx: Ctx, url: string, index: Index | undefined, set: Record<string, string | number | boolean | string[]>, unset: string[]): Promise<void> {
   if (!index) {
     await graph(ctx, "create-node", { node_type: INDEX, node_data: { repo: url, ...set } });
     return;
   }
+  if (!Object.keys(set).length && !unset.length) return;
   await graph(ctx, "edit-node", { ref_id: index.ref_id, node_data: set, ...(unset.length ? { properties_to_be_deleted: unset } : {}) });
 }
 
@@ -806,10 +835,11 @@ export async function pending(ctx: Ctx): Promise<{ ingest: string[]; forget: str
 /** One repository's index as a person sees it, and what they set on it. */
 export interface Status {
   url: string;
-  /** It is documented, its code indexed, and described as it changes: each off until a person turns it on. */
+  /** It is documented, its code indexed, described as it changes, and its features mapped: each off until a person turns it on. */
   document: boolean;
   index: boolean;
   describe: boolean;
+  features: boolean;
   /** The commit its Concept's files were read at. */
   documented?: string;
   commit?: string;
@@ -824,11 +854,47 @@ export interface Status {
   /** How many files its index holds: what describing them costs goes by. */
   files?: number;
   spent?: number;
+  /** How many feature Concepts it has, once they are listed. */
+  feature_count?: number;
+  /** The time of the newest change its features were sorted from. */
+  swept?: string;
+  /** Changes still to read. */
+  changes_left?: number;
+  /** What its features have cost, in dollars. */
+  features_spent?: number;
 }
 
 export const statusOf = (url: string, i: Index | undefined): Status => {
-  const { ref_id: _ref, repo: _repo, document, documentInputs: _inputs, documentText: _text, indexing, describe, describing: _run, ...rest } = i ?? ({ ref_id: "", repo: url } as Index);
-  return { url, document: document === true, index: indexing === true, describe: indexing === true && describe === true, ...rest };
+  const {
+    ref_id: _ref,
+    repo: _repo,
+    document,
+    documentInputs: _inputs,
+    documentText: _text,
+    indexing,
+    describe,
+    describing: _run,
+    features,
+    sweptIds: _ids,
+    sweptHead: _head,
+    themes: _themes,
+    featureText,
+    changesLeft,
+    featuresSpent,
+    ...rest
+  } = i ?? ({ ref_id: "", repo: url } as Index);
+  return {
+    url,
+    document: document === true,
+    index: indexing === true,
+    describe: indexing === true && describe === true,
+    features: indexing === true && features === true,
+    ...rest,
+    // Listed once the first list set where the sweep reads from.
+    ...(rest.swept ? { feature_count: featureText?.length ?? 0 } : {}),
+    ...(changesLeft ? { changes_left: changesLeft } : {}),
+    ...(featuresSpent ? { features_spent: featuresSpent } : {}),
+  };
 };
 
 /** Each of the box's repositories' index, or the ones named. */
@@ -846,33 +912,43 @@ export async function withFiles(ctx: Ctx, s: Status): Promise<Status> {
 }
 
 /**
- * Turn a repository's Concept, its index, or its descriptions on or off.
- * Each is off until a person turns it on. Its Concept is written by the
- * scheduled `document`, which spends on a model, and kept as its docs
+ * Turn a repository's Concept, its index, its descriptions or its features
+ * on or off. Each is off until a person turns it on. Its Concept is written
+ * by the scheduled `document`, which spends on a model, and kept as its docs
  * change; turned off, it is no longer written and stays as it is. An index
  * turned on is built by the next `check`; turned off, the next `check`
- * takes it out of the graph, and its descriptions go with it. Descriptions
- * are written by the scheduled `describe`, which spends on a model.
+ * takes it out of the graph, and its descriptions and features go off with
+ * it. Descriptions are written by the scheduled `describe`, and features
+ * by the scheduled `features`, both of which spend on a model. Features
+ * need the index, and turn the Concept on with them: they sit under it.
+ * Turned on, the next `features` run sweeps the repository, whether or not
+ * its head moved; turned off, its features stay as they are.
  */
-export async function settings(ctx: Ctx, cfg: { repository: string; document?: boolean; index?: boolean; describe?: boolean }): Promise<Status> {
+export async function settings(ctx: Ctx, cfg: { repository: string; document?: boolean; index?: boolean; describe?: boolean; features?: boolean }): Promise<Status> {
   const url = cfg.repository;
   if (!(await repositories(ctx)).some((r) => r.url === url)) throw new Error(`${url} is not one of the box's repositories`);
   const index = (await indexes(ctx)).get(url);
-  const document = cfg.document ?? index?.document === true;
   const indexing = cfg.index ?? index?.indexing === true;
-  const describe = indexing ? cfg.describe ?? index?.describe === true : false;
   if (!indexing && cfg.describe) throw new Error("its code is not indexed: turn its index on to describe it");
+  if (!indexing && cfg.features) throw new Error("its code is not indexed: turn its index on to map its features");
+  const describe = indexing ? cfg.describe ?? index?.describe === true : false;
+  const features = indexing ? cfg.features ?? index?.features === true : false;
+  // Features sit under the repository's Concept: turning them on turns it on.
+  const document = cfg.features ? true : cfg.document ?? index?.document === true;
   const set: Record<string, boolean> = {};
   const unset: string[] = [];
   for (const [field, now, was] of [
     ["document", document, index?.document === true],
     ["indexing", indexing, index?.indexing === true],
     ["describe", describe, index?.describe === true],
+    ["features", features, index?.features === true],
   ] as const) {
     if (now === was) continue;
     if (now) set[field] = true;
     else unset.push(field);
   }
+  // Turned on: the next run sweeps, whether or not the head moved since the last sweep.
+  if (features && index?.features !== true && index?.sweptHead) unset.push("swept_head");
   if (!index && !Object.keys(set).length) return statusOf(url, undefined);
   if (Object.keys(set).length || unset.length) await record(ctx, url, index, set, unset);
   return withFiles(ctx, statusOf(url, (await indexes(ctx)).get(url)));

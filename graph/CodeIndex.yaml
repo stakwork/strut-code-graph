@@ -47,6 +47,28 @@ attributes:
   # its prompts until it ends. One left behind is a run that died: the
   # schedule does not take that commit again.
   describing: ?string
+  # A person's setting, off until they turn it on: its features are mapped,
+  # a Concept for each under its own Concept, sorted from its merged pull
+  # requests and commits by a model as they come.
+  features: ?boolean
+  # How far the features sweep has read: the time of the newest change read
+  # (ISO), and the changes read at exactly that time (`#<number>`, or a sha).
+  swept: ?string
+  swept_ids: ?list
+  # The head at the last sweep that left nothing to read: the schedule
+  # passes the repository by until its head moves.
+  swept_head: ?string
+  # The last 100 technical themes the sweep's model tagged changes with,
+  # oldest first: the next decision reads them.
+  themes: ?list
+  # Changes found and not read yet: the next run reads them first.
+  changes_left: ?int
+  # What its features have cost so far, in dollars.
+  features_spent: ?float
+  # Each feature Concept as the sweep last wrote it, `<name>@<hash of its
+  # text>`: one whose text is not that was edited by someone, and is left
+  # alone. Also which Concepts are its features.
+  feature_text: ?list
 key_spec: repo
 index: [repo]
 title_key: repo

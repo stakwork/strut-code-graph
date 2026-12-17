@@ -1,0 +1,83 @@
+description: Every 15 minutes, map one repo's features, a Concept for each, as its pull requests merge.
+input:
+  url:
+    type: string
+    required: false
+    description: The repository's url. None, as its schedule runs it, takes the next repo whose features are on and due
+params:
+  # The model that lists the features: any name strut's llm step takes.
+  model: sonnet
+  # How far back the first sweep of a repository reads, in days.
+  lookback_days: 10
+steps:
+  # How a first list is made: a Concept, so it is changed with no release.
+  - id: page
+    type: context/concept
+    config:
+      name: Finding Features
+      tool: ""
+  # The repository this run takes, and its first list's prompt when it has none.
+  - id: list
+    type: seed-prompt
+    config:
+      url: "{{ input.url }}"
+      instructions: "{{ page.text }}"
+  # One call, only for a repository with no features listed yet. A call
+  # that fails twice is logged: the repository waits for its head to move.
+  - id: listing
+    type: if
+    config:
+      cond: "{{ list.prompts.length > 0 }}"
+  - id: ask
+    type: llm
+    depends: listing
+    when: true
+    config:
+      prompt: "{{ list.prompts[0] }}"
+      model: "{{ params.model }}"
+      schema:
+        type: object
+        properties:
+          features:
+            type: array
+            items:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+                docs: { type: string }
+                files:
+                  type: array
+                  items: { type: string }
+              required: [name, description, docs, files]
+              additionalProperties: false
+        required: [features]
+        additionalProperties: false
+    options:
+      retry: { max: 1, delayMs: 2000 }
+      onError:
+        id: failed
+        type: log
+        config:
+          level: warn
+          message: "A feature list's call failed: {{ $error.message }}"
+  - id: seed
+    type: seed
+    depends: [list, ask]
+    config:
+      asked: "{{ list.asked }}"
+      answer: "{{ ask }}"
+      sweep: "{{ list.sweep }}"
+      lookback_days: "{{ params.lookback_days }}"
+  # Then its changes since, oldest first: none when nothing is due.
+  - id: sweep
+    type: foreach
+    config:
+      items: "{{ seed.sweep }}"
+      body:
+        id: repository
+        type: subflow
+        config:
+          workflow: feature-sweep
+          input:
+            url: "{{ $current }}"

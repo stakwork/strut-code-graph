@@ -1,0 +1,739 @@
+/**
+ * A repository's features: a Concept for each thing people can do with it,
+ * under the repository's own Concept, kept as its pull requests merge.
+ * Ported from stakgraph's `mcp/src/lab/concepts` sweep (bootstrap, then the
+ * chronological sweep, one change at a time).
+ *
+ * Once, a first list: one model call over what the index knows of the
+ * repository (its Concept, its files and their descriptions, its endpoints
+ * and pages) names its features and the main files of each. That sets where
+ * the sweep starts reading, `lookback_days` back. From then on each merged
+ * pull request and each commit made straight to the default branch is read
+ * from GitHub, oldest first, one at a time, and one call says which
+ * features it belongs to, which it starts, and which it changes the
+ * description of. Each change becomes a `CodeChange`.
+ *
+ * The model is called only from strut's `llm` step, in the workflows: this
+ * package's steps stand either side of it, one building the prompt and one
+ * reading the answer. What the model is told is in Concepts (`Finding
+ * Features`, `Sorting Changes`), read by the workflows and handed in.
+ *
+ * What a sweep keeps is on the repository's `CodeIndex`: where it has read
+ * to (`swept`, and `swept_ids` at exactly that time), the changes found and
+ * not read yet (`changes_left`), the head at the last sweep that left
+ * nothing (`swept_head`), the last themes, what it cost, and each feature
+ * as it was last written (`feature_text`, `<name>@<hash of its text>`): a
+ * feature whose text is not that was edited by someone, and is left alone.
+ * The hash is kept there, as Document keeps its own, and not on the
+ * Concept: strut reads a Concept's `unique_source_id` as the file its text
+ * comes from, and then refuses to change it at all.
+ *
+ * A feature is named `<Feature> (owner/repo)`: a Concept's name is its
+ * identity across the whole graph, so a bare "Jobs" would land on another
+ * Concept, and two repositories' "Authentication" would be one. A name that
+ * is someone else's Concept already is never taken over.
+ */
+import { all, chunks, codeId, ENDPOINT, FILE, graph, indexes, PAGE, record, repositories, text, type Ctx, type Found, type Index } from "./_graph.js";
+import { conceptName, concepts, line, textOf } from "./_document.js";
+import { changesSince, changeText, github, githubRepo, iso, type Change } from "./_github.js";
+
+export const CHANGE = "CodeChange";
+const CONCEPT = "Concept";
+const PARENT_OF = "PARENT_OF";
+const TOUCHES = "TOUCHES";
+const MODIFIES = "MODIFIES";
+
+/** How far back the first sweep reads, in days. */
+export const LOOKBACK_DAYS = 10;
+/** The most changes one run reads: the rest wait for the next. */
+export const MAX_CHANGES = 50;
+/** Upkeep a title is passed by for, with no model call: stakgraph's patterns, case-blind. */
+export const SKIP = ["^bump", "^chore:", "dependabot", "^docs:", "typo", "^ci:"];
+/** How many themes are kept: the last ones. */
+export const MAX_THEMES = 100;
+/** The most of the index one first list hands the model, in characters. */
+const MAX_LIST_CHARS = 400_000;
+
+// ── names, sizes and stamps ───────────────────────────────────────────────
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** A feature's Concept's name: `<Feature> (owner/repo)`, whether or not the model added the repository itself. */
+export function featureName(name: string, repository: string): string {
+  const bare = line(name).replace(new RegExp(`\\s*\\(${escape(repository)}\\)$`, "i"), "").trim();
+  return bare ? `${bare} (${repository})` : "";
+}
+
+/** The name as the model sees it, without the repository. */
+export const bareName = (name: string, repository: string) => (name.endsWith(` (${repository})`) ? name.slice(0, -(repository.length + 3)) : name);
+
+/** How many features to aim for, by how many files the index holds (stakgraph's `classifyRepo`). */
+export function sizeOf(files: number): { size: string; min: number; max: number } {
+  if (files <= 30) return { size: "small", min: 2, max: 5 };
+  if (files <= 200) return { size: "medium", min: 4, max: 10 };
+  return { size: "large", min: 6, max: 15 };
+}
+
+/** `feature_text`'s entries, `<name>@<hash>`, as each feature's hash by name. */
+export function stamps(list: string[] | undefined): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const entry of list ?? []) {
+    const at = entry.lastIndexOf("@");
+    if (at > 0) out.set(entry.slice(0, at), entry.slice(at + 1));
+  }
+  return out;
+}
+
+/** Short ids for the model, one per name: the name as a slug, made unique. */
+export function idsOf(names: string[]): string[] {
+  const used = new Set<string>();
+  return names.map((name) => {
+    const slug =
+      name
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, "-")
+        .replace(/^-|-$/g, "") || "feature";
+    let id = slug;
+    for (let n = 2; used.has(id); n++) id = `${slug}-${n}`;
+    used.add(id);
+    return id;
+  });
+}
+
+/** What a model call cost, in dollars, from the llm step's answer. */
+const costOf = (answer: unknown): number => {
+  const cost = (answer as { cost?: unknown } | undefined)?.cost;
+  return typeof cost === "number" && Number.isFinite(cost) && cost > 0 ? cost : 0;
+};
+
+/** A run's cost added to what the repository's features have cost. */
+const spent = (index: Index | undefined, cost: number): Record<string, number> => (cost > 0 ? { features_spent: Math.round(((index?.featuresSpent ?? 0) + cost) * 10000) / 10000 } : {});
+
+// ── where the sweep has read to ───────────────────────────────────────────
+
+export interface Checkpoint {
+  swept?: string;
+  ids: string[];
+}
+
+const checkpointOf = (index: Index | undefined): Checkpoint => ({ ...(index?.swept ? { swept: index.swept } : {}), ids: index?.sweptIds ?? [] });
+
+/** The change was read: it is before the checkpoint, or at it and among those read there. */
+export function isRead(cp: Checkpoint, c: { at: string; id: string }): boolean {
+  if (!cp.swept) return false;
+  const at = Date.parse(c.at);
+  const swept = Date.parse(cp.swept);
+  return at < swept || (at === swept && cp.ids.includes(c.id));
+}
+
+/** The checkpoint once a change is read. */
+export function advance(cp: Checkpoint, c: { at: string; id: string }): { swept: string; ids: string[] } {
+  if (!cp.swept || Date.parse(c.at) > Date.parse(cp.swept)) return { swept: iso(c.at), ids: [c.id] };
+  if (Date.parse(c.at) === Date.parse(cp.swept)) return { swept: cp.swept, ids: cp.ids.includes(c.id) ? cp.ids : [...cp.ids, c.id] };
+  return { swept: cp.swept, ids: cp.ids };
+}
+
+/** The last themes, with a change's own last, each once. */
+export function withThemes(have: string[], add: string[], most = MAX_THEMES): string[] {
+  const fresh = [...new Set(add.map(line).filter(Boolean))];
+  return [...have.filter((t) => !fresh.includes(t)), ...fresh].slice(-most);
+}
+
+/** The upkeep pattern a title matches, when it matches one. */
+export function upkeep(title: string, patterns: string[] = SKIP): string | undefined {
+  return patterns.find((p) => {
+    try {
+      return new RegExp(p, "i").test(title);
+    } catch {
+      return false;
+    }
+  });
+}
+
+// ── the graph ─────────────────────────────────────────────────────────────
+
+/** One of a repository's features, as the graph holds it. */
+export interface Feature {
+  name: string;
+  ref_id: string;
+  description: string;
+  /** Its text is as the sweep last wrote it: not someone's edit. */
+  ours: boolean;
+}
+
+/** The repository's features that are still in the graph, in the order they were made. */
+async function featuresOf(ctx: Ctx, index: Index | undefined): Promise<Feature[]> {
+  const stamp = stamps(index?.featureText);
+  if (!stamp.size) return [];
+  const pages = await concepts(ctx, [...stamp.keys()]);
+  return [...stamp].flatMap(([name, hash]) => {
+    const page = pages.get(name);
+    return page ? [{ name, ref_id: page.ref_id, description: text(page.properties["description"]) ?? "", ours: textOf(page) === hash }] : [];
+  });
+}
+
+/** Each path's `CodeFile` in the repository's index, by path. A path the index does not hold is not there. */
+async function filesAt(ctx: Ctx, url: string, paths: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (const some of chunks([...new Set(paths)], 500)) {
+    for (const n of await all(ctx, FILE, { repo: url, path: { in: some } })) {
+      const path = text(n.properties["path"]);
+      if (path) out.set(path, n.ref_id);
+    }
+  }
+  return out;
+}
+
+interface Triplet {
+  source_ref_id: string;
+  target_ref_id: string;
+  edge_type: string;
+  edge_data?: Record<string, unknown>;
+  create_schema_if_missing?: boolean;
+}
+
+async function link(ctx: Ctx, triplets: Triplet[]): Promise<void> {
+  for (const some of chunks(triplets, 200)) {
+    const out = await graph<{ failed: number; results: Array<{ error?: string }> }>(ctx, "create-batch-triplet", { triplets: some });
+    if (out.failed) throw new Error(`${out.failed} of ${some.length} links were not written: ${out.results.find((r) => r.error)?.error ?? "no reason given"}`);
+  }
+}
+
+/**
+ * A feature's Concept, made and put under the repository's Concept. "taken"
+ * when a Concept of that name is there already and is not one of the
+ * repository's features: it is someone else's, and stays as it is.
+ */
+async function makeFeature(ctx: Ctx, parent: string, name: string, description: string, docs?: string): Promise<string | "taken"> {
+  const made = await graph<{ ref_id: string; status?: string }>(ctx, "create-node", { node_type: CONCEPT, node_data: { name, description, ...(docs ? { docs } : {}) } });
+  if (made.status === "Warning") return "taken";
+  await graph(ctx, "create-triplet", { source_ref_id: parent, target_ref_id: made.ref_id, edge_type: PARENT_OF });
+  return made.ref_id;
+}
+
+/** `feature_text` as it is now: each feature still in the graph, with its new hash where it was written. */
+async function stampsNow(ctx: Ctx, before: Map<string, string>, kept: string[], written: string[]): Promise<string[]> {
+  const pages = await concepts(ctx, written);
+  const now = new Map(written.flatMap((name) => (pages.get(name) ? [[name, textOf(pages.get(name)!)] as const] : [])));
+  return [...new Set([...kept, ...written])].flatMap((name) => {
+    const hash = now.get(name) ?? before.get(name);
+    return hash ? [`${name}@${hash}`] : [];
+  });
+}
+
+const same = (a: string[] | undefined, b: string[]) => (a ?? []).length === b.length && (a ?? []).every((x, i) => x === b[i]);
+
+// ── which repository a run takes ──────────────────────────────────────────
+
+export interface Due {
+  url?: string;
+  index?: Index;
+  head?: string;
+  why?: string;
+}
+
+/**
+ * The repository a run takes: the one named (a person's run), or the first
+ * by address whose features a person turned on, that is indexed and on
+ * GitHub, whose Concept (`owner/repo`, Document's) exists, and whose head
+ * moved since its last sweep or that has changes left. None when nothing
+ * is due: such a run reads nothing from GitHub and asks no model.
+ */
+export async function due(ctx: Ctx, url?: string): Promise<Due> {
+  const all = await indexes(ctx);
+  const heads = new Map((await repositories(ctx)).map((r) => [r.url, r.head]));
+  if (url) {
+    if (!heads.has(url)) throw new Error(`${url} is not one of the box's repositories`);
+    const index = all.get(url);
+    if (!githubRepo(url)) return { why: "only GitHub repositories for now" };
+    if (!index?.commit) return { why: "its code is not indexed yet" };
+    const name = conceptName(url);
+    if (!(await concepts(ctx, [name])).has(name)) return { why: `its Concept, ${name}, is not written yet: Document writes it` };
+    return { url, index, ...(heads.get(url) ? { head: heads.get(url) } : {}) };
+  }
+  const waiting = [...all.values()]
+    .filter((i) => i.features && i.indexing && i.commit && heads.has(i.repo) && githubRepo(i.repo) && (i.changesLeft || heads.get(i.repo) !== i.sweptHead))
+    .sort((a, b) => a.repo.localeCompare(b.repo));
+  if (!waiting.length) return { why: "no repository is due" };
+  const pages = await concepts(ctx, waiting.map((i) => conceptName(i.repo)));
+  const next = waiting.find((i) => pages.has(conceptName(i.repo)));
+  if (!next) return { why: "no repository is due: those turned on wait for Document to write their Concept" };
+  return { url: next.repo, index: next, ...(heads.get(next.repo) ? { head: heads.get(next.repo) } : {}) };
+}
+
+// ── the first list ────────────────────────────────────────────────────────
+
+/** What the model is told when the Concept that says how is not there to read. */
+const LIST_FALLBACK =
+  "Name this repository's features: the distinct things people can do with it, broad rather than granular. For each, `name` (what it does for people, no technology names), `description` (one or two sentences), `docs` (short markdown: an overview, its core files, its main parts) and `files` (its core source files, as listed).";
+
+interface Listed {
+  path: string;
+  name?: string;
+  verb?: string;
+  description?: string;
+}
+
+/** The whole prompt of a first list, or undefined when the index is too large for one call even without descriptions. */
+export function listPromptFor(o: { instructions: string; repository: string; url: string; concept: { description?: string; docs?: string }; files: Listed[]; endpoints: Listed[]; pages: Listed[] }): string | undefined {
+  const { size, min, max } = sizeOf(o.files.length);
+  const byPath = (a: Listed, b: Listed) => a.path.localeCompare(b.path) || (a.name ?? "").localeCompare(b.name ?? "");
+  const entry = (x: Listed, described: boolean) =>
+    `${[x.verb, x.name].filter(Boolean).join(" ")}${x.name ? ` (${x.path})` : x.path}${described && x.description ? ` — ${x.description}` : ""}`;
+  const build = (described: boolean) =>
+    [
+      o.instructions.trim() || LIST_FALLBACK,
+      "",
+      `Repository: ${o.repository} (${o.url})`,
+      `It is a ${size} repository: ${o.files.length} files in its index. Aim for ${min} to ${max} features.`,
+      "",
+      "Its Concept:",
+      "<concept>",
+      [o.concept.description, o.concept.docs].filter(Boolean).join("\n\n") || "(none)",
+      "</concept>",
+      "",
+      described ? "Its files, each with what it does where the index says:" : "Its files (there are too many to give what each does here):",
+      "<files>",
+      ...[...o.files].sort(byPath).map((f) => entry(f, described)),
+      "</files>",
+      ...(o.endpoints.length ? ["", "Its endpoints:", "<endpoints>", ...[...o.endpoints].sort(byPath).map((e) => entry(e, described)), "</endpoints>"] : []),
+      ...(o.pages.length ? ["", "Its pages:", "<pages>", ...[...o.pages].sort(byPath).map((p) => entry(p, described)), "</pages>"] : []),
+      "",
+      "List the repository's features: for each, `name`, `description`, `docs` and `files`, each file's path exactly as listed above.",
+    ].join("\n");
+  const whole = build(true);
+  if (whole.length <= MAX_LIST_CHARS) return whole;
+  const bare = build(false);
+  return bare.length <= MAX_LIST_CHARS ? bare : undefined;
+}
+
+/** One first list a call makes. */
+export interface ListAsked {
+  url: string;
+  head?: string;
+}
+
+export interface ListPrepared {
+  url?: string;
+  /** The first list's prompt, or none. */
+  prompts: string[];
+  /** Which repository it lists, beside it. */
+  asked?: ListAsked;
+  /** The repository to sweep with no list first: its features are listed already. */
+  sweep: string[];
+  why?: string;
+}
+
+/**
+ * The `features` workflow's first step: which repository this run takes, and
+ * whether it needs its first list. A repository is listed once: when no
+ * sweep has read it yet (no `swept`). Listed already, it goes straight to
+ * the sweep.
+ */
+export async function listPrompt(ctx: Ctx, cfg: { url?: string; instructions?: string }): Promise<ListPrepared> {
+  const d = await due(ctx, cfg.url);
+  if (!d.url) return { prompts: [], sweep: [], ...(d.why ? { why: d.why } : {}) };
+  if (d.index?.swept) return { url: d.url, prompts: [], sweep: [d.url] };
+  const repository = conceptName(d.url);
+  const page = (await concepts(ctx, [repository])).get(repository);
+  const listed = (n: Found): Listed => ({
+    path: text(n.properties["path"]) ?? "",
+    ...(text(n.properties["description"]) ? { description: text(n.properties["description"]) } : {}),
+  });
+  const named = (n: Found): Listed => ({ ...listed(n), name: text(n.properties["name"]) ?? "", ...(text(n.properties["verb"]) ? { verb: text(n.properties["verb"]) } : {}) });
+  const [files, endpoints, pages] = await Promise.all([all(ctx, FILE, { repo: d.url }), all(ctx, ENDPOINT, { repo: d.url }), all(ctx, PAGE, { repo: d.url })]);
+  const prompt = listPromptFor({
+    instructions: cfg.instructions ?? "",
+    repository,
+    url: d.url,
+    concept: { description: text(page?.properties["description"]), docs: text(page?.properties["docs"]) },
+    files: files.map(listed),
+    endpoints: endpoints.map(named),
+    pages: pages.map(named),
+  });
+  if (!prompt) return { url: d.url, prompts: [], sweep: [], why: `its index is too large to list in one call: ${files.length} files` };
+  return { url: d.url, prompts: [prompt], asked: { url: d.url, ...(d.head ? { head: d.head } : {}) }, sweep: [] };
+}
+
+export interface Seeded {
+  /** The repositories to sweep now: listed already, or just listed. */
+  sweep: string[];
+  /** The features listed, by name. */
+  listed: string[];
+  /** Names that are someone else's Concept already: left alone. */
+  taken: string[];
+  /** Links written from the features to the files the list named. */
+  linked: number;
+  /** Lists that failed, and why: tried again once the head moves. */
+  failed: Array<{ url: string; why: string }>;
+  cost: number;
+}
+
+/**
+ * Write a first list, `{ features: [{ name, description, docs, files }] }`:
+ * a Concept for each feature under the repository's Concept, linked to the
+ * `CodeFile` nodes it named (by repository and path, `MODIFIES` with
+ * `importance` 1; a path not in the index is passed by), and the
+ * checkpoint `lookback_days` back. A call that did not answer lists
+ * nothing and waits for the repository's head to move, so a call that
+ * keeps failing does not keep spending.
+ */
+export async function seed(ctx: Ctx, cfg: { asked?: ListAsked; answer?: unknown; sweep?: string[]; lookback_days?: number }): Promise<Seeded> {
+  const out: Seeded = { sweep: [...(cfg.sweep ?? [])], listed: [], taken: [], linked: 0, failed: [], cost: 0 };
+  for (const a of cfg.asked ? [cfg.asked] : []) {
+    const answer = cfg.answer as { features?: unknown } | undefined;
+    const cost = costOf(answer);
+    out.cost += cost;
+    const index = (await indexes(ctx)).get(a.url);
+    const repository = conceptName(a.url);
+    const parent = (await concepts(ctx, [repository])).get(repository);
+    if (!Array.isArray(answer?.features) || !parent) {
+      await record(ctx, a.url, index, { ...(a.head ? { swept_head: a.head } : {}), ...spent(index, cost) }, []);
+      out.failed.push({ url: a.url, why: parent ? "the call did not answer" : `its Concept, ${repository}, is gone` });
+      continue;
+    }
+    const refs = new Map<string, string>();
+    const files = new Map<string, Set<string>>();
+    for (const f of answer.features as Array<{ name?: unknown; description?: unknown; docs?: unknown; files?: unknown }>) {
+      const name = featureName(String(f?.name ?? ""), repository);
+      const description = line(f?.description);
+      if (!name || !description) continue;
+      const paths = (Array.isArray(f?.files) ? f.files : []).filter((p): p is string => typeof p === "string").map((p) => p.trim().replace(/^\.?\//, ""));
+      if (!refs.has(name)) {
+        const made = await makeFeature(ctx, parent.ref_id, name, description, typeof f?.docs === "string" ? f.docs.trim() : undefined);
+        if (made === "taken") {
+          out.taken.push(name);
+          continue;
+        }
+        refs.set(name, made);
+        out.listed.push(name);
+      }
+      const ref = refs.get(name)!;
+      files.set(ref, new Set([...(files.get(ref) ?? []), ...paths]));
+    }
+    const at = await filesAt(ctx, a.url, [...files.values()].flatMap((s) => [...s]));
+    const triplets: Triplet[] = [...files].flatMap(([ref, paths]) =>
+      [...paths].flatMap((path) =>
+        at.has(path)
+          ? [{ source_ref_id: ref, target_ref_id: at.get(path)!, edge_type: MODIFIES, edge_data: { importance: 1 }, create_schema_if_missing: true }]
+          : [],
+      ),
+    );
+    // A Concept is strut's type, so no package may carry a rule from it: the first link writes it.
+    await link(ctx, triplets);
+    out.linked += triplets.length;
+    const feature_text = await stampsNow(ctx, new Map(), [], out.listed.filter((n) => refs.has(n)));
+    const from = new Date(Date.now() - (cfg.lookback_days ?? LOOKBACK_DAYS) * 86_400_000).toISOString();
+    const unset = [...(index?.sweptIds ? ["swept_ids"] : []), ...(index?.sweptHead ? ["swept_head"] : [])];
+    await record(ctx, a.url, index, { swept: from, ...(feature_text.length ? { feature_text } : {}), ...spent(index, cost) }, unset);
+    out.sweep.push(a.url);
+  }
+  out.cost = Math.round(out.cost * 10000) / 10000;
+  return out;
+}
+
+// ── the changes ───────────────────────────────────────────────────────────
+
+/** A change as the sweep hands it on: with the head it was listed at, and the change before it in this run. */
+export interface Swept extends Change {
+  head?: string;
+  after?: { at: string; id: string };
+}
+
+export interface Listing {
+  url: string;
+  changes: Swept[];
+  /** Every change found, and those left for the next run. */
+  total: number;
+  left: number;
+  why?: string;
+}
+
+/**
+ * The changes since where the sweep has read to, oldest first, at most
+ * `max_changes`: the rest wait for the next run, counted on the `CodeIndex`
+ * as `changes_left` (each change read takes one off). With none, the head
+ * is recorded as swept, so the schedule passes the repository by until it
+ * moves.
+ */
+export async function changes(ctx: Ctx, cfg: { url: string; api?: string; max_changes?: number }): Promise<Listing> {
+  const url = cfg.url;
+  const index = (await indexes(ctx)).get(url);
+  if (!index?.swept) return { url, changes: [], total: 0, left: 0, why: "its features are not listed yet" };
+  const gh = await github(ctx, url, cfg.api);
+  if (!gh) return { url, changes: [], total: 0, left: 0, why: "only GitHub repositories for now" };
+  const head = (await repositories(ctx)).find((r) => r.url === url)?.head;
+  const found = await changesSince(gh, index.swept, index.sweptIds ?? []);
+  const taken = found.slice(0, cfg.max_changes ?? MAX_CHANGES);
+  if (!found.length) await record(ctx, url, index, head && head !== index.sweptHead ? { swept_head: head } : {}, index.changesLeft !== undefined ? ["changes_left"] : []);
+  else if (index.changesLeft !== found.length) await record(ctx, url, index, { changes_left: found.length }, []);
+  return {
+    url,
+    changes: taken.map((c, i) => ({ ...c, ...(head ? { head } : {}), ...(i ? { after: { at: taken[i - 1]!.at, id: taken[i - 1]!.id } } : {}) })),
+    total: found.length,
+    left: found.length - taken.length,
+  };
+}
+
+// ── one change ────────────────────────────────────────────────────────────
+
+/** What the model is told when the Concept that says how is not there to read. */
+const SORT_FALLBACK =
+  "Decide which of the repository's features this change belongs to. Answer with `actions` (add, create, ignore), `existing` (the ids of the features it adds to), `create` (new features, each a `name` and a `description`), `update` (features whose description it changes: `id` and the new `description`), `themes` (short technical tags), `summary` (what the change does) and `reasoning`.";
+
+/** The whole prompt of one change's call (stakgraph's `formatConceptContext` and `formatThemeContext`). */
+export function changePromptFor(o: { instructions: string; repository: string; features: Array<{ id: string; name: string; description: string; changes: number }>; themes: string[]; change: string }): string {
+  const features = o.features.length
+    ? o.features.map((f) => `- **${f.name}** (\`${f.id}\`): ${f.description} [${f.changes} ${f.changes === 1 ? "change" : "changes"}]`).join("\n")
+    : "No features yet.";
+  const themes = o.themes.length ? `## Recent technical themes (the last ${Math.min(o.themes.length, MAX_THEMES)}, newest first)\n\n${[...o.themes].reverse().slice(0, MAX_THEMES).join(", ")}` : "## Recent technical themes\n\nNo themes yet.";
+  return [
+    o.instructions.trim() || SORT_FALLBACK,
+    "",
+    `Repository: ${o.repository}`,
+    "",
+    `## Current features\n\n${features}`,
+    "",
+    themes,
+    "",
+    o.change.trim(),
+    "",
+    "Sort this change into the repository's features. An `id` is one of the features' ids above.",
+  ].join("\n");
+}
+
+export interface ChangePrepared {
+  prompts: string[];
+  /** The features the prompt named, each with the id it gave. */
+  features: Array<{ id: string; name: string }>;
+  /** Every path the change touched. */
+  files: string[];
+  /** The upkeep pattern its title matched: read with no call. */
+  skipped?: string;
+  /** Why it is not read now: read already, or the change before it was not. */
+  why?: string;
+}
+
+/** How many changes each feature has, by its ref_id. */
+async function changeCounts(ctx: Ctx, url: string, features: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!features.length) return out;
+  const wanted = new Set(features);
+  const refs = (await all(ctx, CHANGE, { repo: url })).map((n) => n.ref_id);
+  for (const among of chunks(refs, 5000)) {
+    const { edges } = await graph<{ edges: Array<{ source: string; target: string; edge_type: string }> }>(ctx, "graph-edges", { ref_ids: features, among });
+    for (const e of edges) if (e.edge_type === TOUCHES && wanted.has(e.target)) out.set(e.target, (out.get(e.target) ?? 0) + 1);
+  }
+  return out;
+}
+
+/**
+ * The `feature-change` workflow's first step: the prompt for one change.
+ * Only the next change is read: one read already, or one whose change
+ * before it was not read (its call failed), asks nothing, so the sweep
+ * never passes a change it could not sort. A title that matches an upkeep
+ * pattern is read with no call.
+ */
+export async function changePrompt(ctx: Ctx, cfg: { url: string; change: Swept; instructions?: string; api?: string; skip?: string[] }): Promise<ChangePrepared> {
+  const none = { prompts: [], features: [], files: [] };
+  const index = (await indexes(ctx)).get(cfg.url);
+  const cp = checkpointOf(index);
+  if (isRead(cp, cfg.change)) return { ...none, why: "read already" };
+  if (cfg.change.after && !isRead(cp, cfg.change.after)) return { ...none, why: "waits: the change before it was not read" };
+  const skipped = upkeep(cfg.change.title, cfg.skip ?? SKIP);
+  if (skipped) return { ...none, skipped };
+  const gh = await github(ctx, cfg.url, cfg.api);
+  if (!gh) return { ...none, why: "only GitHub repositories for now" };
+  const { text: change, files } = await changeText(gh, cfg.change);
+  const repository = conceptName(cfg.url);
+  const features = await featuresOf(ctx, index);
+  const counts = await changeCounts(ctx, cfg.url, features.map((f) => f.ref_id));
+  const ids = idsOf(features.map((f) => bareName(f.name, repository)));
+  const prompt = changePromptFor({
+    instructions: cfg.instructions ?? "",
+    repository,
+    features: features.map((f, i) => ({ id: ids[i]!, name: bareName(f.name, repository), description: f.description, changes: counts.get(f.ref_id) ?? 0 })),
+    themes: index?.themes ?? [],
+    change,
+  });
+  return { prompts: [prompt], features: features.map((f, i) => ({ id: ids[i]!, name: f.name })), files };
+}
+
+/** A model's answer for one change, as what to write. */
+export interface Decision {
+  /** Features it belongs to, by name. */
+  touch: string[];
+  /** Features it starts. */
+  create: Array<{ name: string; description: string }>;
+  /** Features whose description it changes. */
+  update: Array<{ name: string; description: string }>;
+  themes: string[];
+  summary: string;
+  /** What it added that matters, each `<path>: <name>, <name>`. */
+  declarations: string[];
+}
+
+/**
+ * Read an answer, `{ actions, existing, create, update, themes, summary,
+ * reasoning, declarations? }`, against the features the prompt named. An id
+ * the prompt did not give is passed by; a feature to create that has the
+ * name of one there is added to instead. Undefined when it is not an answer.
+ */
+export function decisionOf(answer: unknown, features: Array<{ id: string; name: string }>, repository: string): Decision | undefined {
+  const a = answer as { actions?: unknown; existing?: unknown; create?: unknown; update?: unknown; themes?: unknown; summary?: unknown; declarations?: unknown } | undefined;
+  if (!a || typeof a !== "object" || !Array.isArray(a.actions) || typeof a.summary !== "string") return undefined;
+  const byId = new Map(features.map((f) => [f.id, f.name]));
+  const names = new Set(features.map((f) => f.name));
+  const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+  const touch = new Set<string>();
+  const create: Decision["create"] = [];
+  if (a.actions.includes("add")) for (const id of list(a.existing)) if (byId.has(String(id))) touch.add(byId.get(String(id))!);
+  if (a.actions.includes("create")) {
+    for (const f of list(a.create)) {
+      const name = featureName(String(f?.name ?? ""), repository);
+      const description = line(f?.description);
+      if (!name || !description) continue;
+      if (names.has(name)) touch.add(name);
+      else if (!create.some((c) => c.name === name)) create.push({ name, description });
+    }
+  }
+  const update: Decision["update"] = [];
+  for (const u of list(a.update)) {
+    const name = byId.get(String(u?.id));
+    const description = line(u?.description);
+    if (name && description) update.push({ name, description });
+  }
+  return {
+    touch: [...touch],
+    create,
+    update,
+    themes: list(a.themes).filter((t): t is string => typeof t === "string" && !!t.trim()).map((t) => t.trim()),
+    summary: a.summary.trim(),
+    declarations: list(a.declarations).flatMap((d) => {
+      const names = list(d?.names).filter((n): n is string => typeof n === "string" && !!n.trim());
+      return typeof d?.file === "string" && names.length ? [`${d.file}: ${names.join(", ")}`] : [];
+    }),
+  };
+}
+
+export interface Applied {
+  /** The change, `#<number>` or a sha. */
+  change: string;
+  /** It was read: its record written and the checkpoint moved past it. */
+  read: boolean;
+  why?: string;
+  /** The upkeep pattern it was passed by for. */
+  skipped?: string;
+  touched: string[];
+  created: string[];
+  updated: string[];
+  /** Features someone edited: their description is left as it is. */
+  edited: string[];
+  /** Names that are someone else's Concept already. */
+  taken: string[];
+  cost: number;
+}
+
+/**
+ * The `feature-change` workflow's last step: write one change. Its
+ * `CodeChange`, `TOUCHES` each feature it belongs to and `MODIFIES` each
+ * file in the index it changed; a feature it starts, under the repository's
+ * Concept; a description it changes, unless someone edited that feature.
+ * Then the checkpoint moves past it, its cost is added, and once no change
+ * is left the head is recorded as swept. A call that did not answer writes
+ * nothing: the checkpoint stays before it, and the next run reads it again.
+ */
+export async function apply(ctx: Ctx, cfg: { url: string; change: Swept; features?: Array<{ id: string; name: string }>; files?: string[]; answer?: unknown; skipped?: string; why?: string }): Promise<Applied> {
+  const c = cfg.change;
+  const out: Applied = { change: c.id, read: false, touched: [], created: [], updated: [], edited: [], taken: [], cost: 0 };
+  if (cfg.why) return { ...out, why: cfg.why };
+  const index = (await indexes(ctx)).get(cfg.url);
+  const cp = checkpointOf(index);
+  if (isRead(cp, c)) return { ...out, why: "read already" };
+  const repository = conceptName(cfg.url);
+  const answer = cfg.answer;
+  const decision = cfg.skipped ? undefined : decisionOf(answer, cfg.features ?? [], repository);
+  if (!cfg.skipped && !decision) return { ...out, why: "the call did not answer: the sweep stops here, and the next run reads it again" };
+  out.cost = costOf(answer);
+
+  const made = await graph<{ ref_id: string }>(ctx, "create-node", {
+    node_type: CHANGE,
+    node_data: {
+      change_id: codeId(cfg.url, `${c.kind}:${c.number ?? c.sha}`),
+      repo: cfg.url,
+      kind: c.kind,
+      ...(c.number !== undefined ? { number: c.number } : {}),
+      ...(c.sha ? { sha: c.sha } : {}),
+      title: c.title || c.id,
+      url: c.url,
+      at: c.at,
+      summary: decision?.summary || c.title || c.id,
+      files: decision ? (cfg.files ?? []) : [],
+      ...(decision?.declarations.length ? { declarations: decision.declarations } : {}),
+      ...(decision?.themes.length ? { themes: decision.themes } : {}),
+      ...(cfg.skipped ? { skipped: cfg.skipped } : {}),
+      ...(out.cost ? { cost: out.cost } : {}),
+    },
+  });
+
+  const set: Record<string, string | number | string[]> = {};
+  if (decision) {
+    const before = stamps(index?.featureText);
+    const current = new Map((await featuresOf(ctx, index)).map((f) => [f.name, f]));
+    const touch = new Set(decision.touch.filter((n) => current.has(n)));
+    const written: string[] = [];
+    const parent = decision.create.length ? (await concepts(ctx, [repository])).get(repository) : undefined;
+    for (const f of decision.create) {
+      if (current.has(f.name)) {
+        touch.add(f.name);
+        continue;
+      }
+      const ref = parent ? await makeFeature(ctx, parent.ref_id, f.name, f.description) : "taken";
+      if (ref === "taken") {
+        out.taken.push(f.name);
+        continue;
+      }
+      current.set(f.name, { name: f.name, ref_id: ref, description: f.description, ours: true });
+      out.created.push(f.name);
+      written.push(f.name);
+      touch.add(f.name);
+    }
+    for (const u of decision.update) {
+      const f = current.get(u.name);
+      if (!f) continue;
+      touch.add(u.name);
+      if (!f.ours) {
+        out.edited.push(u.name);
+        continue;
+      }
+      if (u.description === f.description) continue;
+      await graph(ctx, "edit-node", { ref_id: f.ref_id, node_data: { description: u.description } });
+      out.updated.push(u.name);
+      written.push(u.name);
+    }
+    out.touched = [...touch];
+    const files = await filesAt(ctx, cfg.url, cfg.files ?? []);
+    await link(ctx, [
+      ...out.touched.map((name) => ({ source_ref_id: made.ref_id, target_ref_id: current.get(name)!.ref_id, edge_type: TOUCHES })),
+      ...[...files.values()].map((file) => ({ source_ref_id: made.ref_id, target_ref_id: file, edge_type: MODIFIES })),
+    ]);
+    const feature_text = await stampsNow(ctx, before, [...current.keys()], written);
+    if (!same(index?.featureText, feature_text)) set["feature_text"] = feature_text;
+    const themes = withThemes(index?.themes ?? [], decision.themes);
+    if (!same(index?.themes, themes)) set["themes"] = themes;
+  }
+
+  const next = advance(cp, c);
+  set["swept"] = next.swept;
+  set["swept_ids"] = next.ids;
+  Object.assign(set, spent(index, out.cost));
+  const left = Math.max(0, (index?.changesLeft ?? 1) - 1);
+  const unset: string[] = [];
+  if (left) set["changes_left"] = left;
+  else {
+    if (index?.changesLeft !== undefined) unset.push("changes_left");
+    if (c.head) set["swept_head"] = c.head;
+  }
+  await record(ctx, cfg.url, index, set, unset);
+  return { ...out, read: true, ...(cfg.skipped ? { skipped: cfg.skipped } : {}) };
+}
