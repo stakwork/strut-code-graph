@@ -15,8 +15,11 @@ Use your tools to explore the repository's structure and read its key
 files: the README, entry points, route definitions, the main modules. Be
 thorough but focused: read enough to understand what each feature does,
 but don't try to read every file. What the index gives you tells you where
-to look first; the code itself is what you name features from. Then
-identify the distinct user-facing capabilities this software provides.
+to look first; the code itself is what you name features from. Never
+answer from the list of files alone: read the README when there is one,
+and open the entry points and main modules of each feature before you name
+it. Then identify the distinct user-facing capabilities this software
+provides.
 
 A "feature" is a distinct user-facing capability or business function:
 something an END USER directly interacts with or gets value from. Think:

@@ -30,11 +30,13 @@ sits under the repository's own Concept, `owner/repo`, which sits under
 The `features` workflow, every 15 minutes, takes one repository whose
 switch is on and whose code moved:
 
-1. **Once, the first list.** One model call reads what the index knows of
-   the repository (its Concept, its files and their descriptions, its
-   endpoints and pages) and names its features and the main files of
-   each, as `Finding Features` says. The sweep then reads the last ten
-   days of changes.
+1. **Once, the first list.** An agent explores a checkout of the
+   repository, starting from what the index knows of it (its Concept, its
+   files and their descriptions, its endpoints and pages), and names its
+   features and the main files of each, as `Finding Features` says. The
+   sweep then reads the last ten days of changes. Both can be chosen as
+   Features is turned on: how many days back, and fewer or more features
+   than the repository's size gives.
 2. **Then each change, oldest first.** Each new merged pull request and
    commit is read from GitHub, and one model call says which features it
    belongs to, which new feature it starts, and whose description it

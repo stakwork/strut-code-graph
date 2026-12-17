@@ -30,13 +30,13 @@ text. Strut writes the graph.
 | `workflows/forget.yaml` | Started when a `Repository` is deleted (`on:` in `strut.yaml`): its index goes with it, and its Concept, its feature Concepts and its `CodeChange` records, except a Concept someone edited |
 | `workflows/describe.yaml` | Writes a description for each file and for what is in it, with a model. Every 15 minutes for a repository whose descriptions are on, or run by a person for any one (below) |
 | `workflows/document.yaml` | Writes a repository's Concept, `owner/repo`, with a model. Every 15 minutes for each repository whose `document` is on and whose sources changed, or run by a person for any one (below) |
-| `workflows/features.yaml` | Maps one repository's features. Every 15 minutes for the first repository whose `features` is on and whose head moved, or run by a person for any one (below): its first list when it has none, then `feature-sweep` |
+| `workflows/features.yaml` | Maps one repository's features. Every 15 minutes for the first repository whose `features` is on and whose head moved, or run by a person for any one (below): its first list when it has none (strut's `agent` over a `git/checkout` of it), then `feature-sweep` |
 | `workflows/feature-sweep.yaml` | A repository's merged pull requests and commits since the last one read, oldest first, each through `feature-change`; then a write-up for each feature they touched, each through `feature-docs`; then `links` |
 | `workflows/feature-change.yaml`, `feature-docs.yaml` | One change sorted into the features; one feature's write-up. Each is one `llm` call in a workflow of its own, so its retry and `onError` apply |
 | `concepts/Code Index.md` | The `Code Index` page: what the index holds and how to get from a node to its code, for a person or an agent |
 | `concepts/Code Descriptions.md` | The `Code Descriptions` page, under it: what the model is told a good description is. Change the page to change what is written |
 | `concepts/Repository Concepts.md` | The `Repository Concepts` Concept, under it too: what the model is told a repository's Concept says. Change it to change what is written |
-| `concepts/Code Features.md` | The `Code Features` Concept, under `Code Index`: what a feature Concept holds and how it is kept. Under it, `Finding Features`, `Sorting Changes` and `Feature Docs`: what the model is told for the first list, for sorting a change and for a write-up. Change one to change what is written |
+| `concepts/Code Features.md` | The `Code Features` Concept, under `Code Index`: what a feature Concept holds and how it is kept. Under it, `Finding Features`, `Sorting Changes` and `Feature Docs`: what the agent is told for the first list, and the model for sorting a change and for a write-up. Change one to change what is written |
 | `concepts/Code Questions.md` | The `Code Questions` page, a kind of job under strut's `Job`: a question about a repository's code, answered from its index first. `job:` in `strut.yaml` gives the job agent `indexes`, to see which repositories are indexed |
 | `steps/pending.ts`, `ingest.ts`, `forget.ts` | The index's three steps |
 | `steps/indexes.ts`, `settings.ts` | Each repository's index, Concept and features as a person sees them, and turning each on or off: what stadeum/code's app calls |
@@ -258,7 +258,8 @@ the Concepts about some code with `linked: "MODIFIES>CodeFile"`. The
 names carry the repository because a Concept's name is its identity across
 the graph: a bare "Search" would land on another Concept. Ported from
 stakgraph's `mcp/src/lab/concepts` sweep. The model is called only from
-strut's `llm` step, each call between a step that builds its prompt and one
+strut's own steps, named in the workflows (`agent` for the first list,
+`llm` for the rest), each between a step that builds its prompt and one
 that reads its answer, and what it is told is in Concepts.
 
 A run takes one repository: the first by address whose `features` is on,
@@ -266,12 +267,22 @@ that is indexed and on GitHub, whose Concept (`owner/repo`, Document's)
 exists, and whose head moved since its last sweep or that has changes
 left. With none due it reads nothing from GitHub and asks no model.
 
-1. **Once, the first list.** `seed-prompt` hands one call the repository's
-   Concept and what its index knows (its files and their descriptions, its
-   endpoints and pages), with how many features to aim for by its size
-   (2 to 5, 4 to 10 or 6 to 15). `seed` writes a Concept for each feature,
-   keeps the files each was named with (`feature_files`) and starts the
-   sweep `lookback_days` (10) back.
+1. **Once, the first list.** It shapes every sort after it, so it is
+   worth more than one call. `git/checkout` checks the repository out with
+   the run's token, and strut's `agent` explores that checkout (reading
+   files, searching, listing; no web, at most `max_steps`, 100, tool turns)
+   as `Finding Features` says. `seed-prompt` hands it, as a start, the
+   repository's Concept and what its index knows (its files and their
+   descriptions, its endpoints and pages, cut to 40,000 characters and
+   saying how many more the checkout holds), and how many features to aim
+   for: by its size (2 to 5, 4 to 10 or 6 to 15), one step fewer or more
+   when a person chose so (`feature_detail`). It answers through a schema,
+   `{ features: [{ name, description, docs, files }] }`. A checkout or an
+   agent that fails is tried once more, then logged, and the repository
+   waits for its head to move. `seed` writes a Concept for each feature,
+   keeps the files each was named with that the index holds
+   (`feature_files`) and starts the sweep `lookback_days` back: the
+   repository's own when a person chose it, else 10.
 2. **Then each change, oldest first.** `changes` reads from GitHub, as the
    run's person (`requires.git`: strut's token for the host, none when it
    has none), the pull requests merged since the last one read and the
@@ -313,15 +324,26 @@ What its features have cost is on the `CodeIndex`, `features_spent`.
 `maxRunCostUsd` caps `features` and `feature-sweep` at $5 a run.
 
 **What it costs: the first measurement** (2026-12-17, stakwork/strut-code-graph
-at a482ec9, its 11 indexed files without descriptions, `sonnet`). The
-first run listed 3 features, sorted the last ten days' 10 changes (9 pull
-requests and the first commit) into them, starting a fourth, wrote up the
-4 features they touched and linked them to their files: 15 calls, **$0.44**,
-97 seconds. The first list cost $0.04, sorting $0.32 ($0.02 to $0.05 a
-change, by its size) and the write-ups $0.09. A second run, with nothing
-new, asked no model and read nothing from GitHub. Document's Concept of the
-repository, which the features sit under, is another $0.03. GitHub was read
-with no token, within its 60 requests an hour.
+at a482ec9, its 11 indexed files without descriptions, `sonnet`, from no
+features). The agent read the README, `strut.yaml`, the folders and the
+main steps, and listed 3 features: 2 model calls, $0.05, 12 seconds. The
+run then sorted the last ten days' 10 changes (9 pull requests and the
+first commit) into them, wrote up the 3 features they touched and linked
+them to their files: 15 calls in all, **$0.43**, 77 seconds. Sorting cost
+$0.31 ($0.02 to $0.05 a change, by its size) and the write-ups $0.07. A
+second run, with nothing new, asked no model and read nothing from GitHub.
+Document's Concept of the repository, which the features sit under, is
+another $0.03. GitHub was read with no token, which allows 60 requests an
+hour: a third full run within the same hour ran out of them, failed at the
+change it could not read, and its next run takes up from there.
+
+The same run with the first list made by one `llm` call over the index
+(before the agent) listed 3 features for $0.04 in 19 seconds, and sorting
+started a fourth (Code Questions), which the agent folded into a first-list
+feature from the start; the whole run was 15 calls and $0.44. On a
+repository this small the agent costs what one call did; it is on a large
+one, whose index is cut and whose files the index list alone cannot
+explain, that reading the code is meant to pay.
 
 ## Turning it on and off
 
@@ -359,7 +381,12 @@ them, as the person):
   with it, except a feature someone edited. `indexes` says how many
   features it has (`feature_count`), the time of the newest change read
   (`swept`), the changes left for the next run (`changes_left`) and what
-  they have cost (`features_spent`).
+  they have cost (`features_spent`). Two choices go with it, read only
+  when its features are first listed: how many days back the first sweep
+  reads (`lookback_days`, unset: 10) and how detailed the first list is
+  (`feature_detail`: `fewer` or `more` features than its size gives,
+  unset: by its size). `settings` takes them, `null` puts one back to its
+  default, and `indexes` says them.
 
 ## What it needs
 
@@ -373,7 +400,8 @@ them, as the person):
   and says why.
 - **A graph**: Neo4j or a LadybugDB file.
 - **A model**, for `describe`, `document` and `features`: whichever
-  strut's `llm` step reaches.
+  strut's `llm` and `agent` steps reach. The agent's tools need git and
+  ripgrep (`rg`) on the server's PATH.
 - **GitHub**, for `features`: `requires.git: true` in `strut.yaml` hands
   its steps the run's token for a repository's host, the person's own
   GitHub token. A public repository is read without one, within GitHub's
@@ -394,7 +422,10 @@ planning tests still run.
 
 The features are tested on a strut of their own: a repository with an
 index, Document's Concept and pull requests on a small GitHub stand-in on
-the machine, the model stood in for by which prompt it is handed. The first
-list, each change sorted oldest first, the write-ups, the links and their
+the machine, its checkout read from a copy on the machine (git's
+`insteadOf`, through strut's shell), and the model stood in for by which
+prompt it is handed (the agent answering through its `final_answer` tool).
+The two choices, the first list and a failed one, each change sorted
+oldest first, the write-ups, the links and their
 importance, an index rebuilt from nothing, a call that fails, a feature
 someone edited, the switch, and a repository leaving.
