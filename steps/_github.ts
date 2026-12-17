@@ -8,12 +8,23 @@
  * Read through the step's own `ctx.services.http`, with the run's token for
  * the repository's host (`secrets.git(url)`, which strut hands a package
  * whose strut.yaml says `requires.git: true`), sent only when there is one.
- * The API's address is an input, so a test points it at a stand-in.
+ * The API's address is an input, so a test points it at a stand-in; the
+ * token goes only to GitHub's own API, and any other address is read with
+ * none, so a workflow's params can never send the person's token elsewhere.
  */
 import { said, type Ctx } from "./_graph.js";
 
 /** GitHub's REST API. */
 export const API = "https://api.github.com";
+
+/** The address is GitHub's own API: the only one the run's token is sent to. */
+export function isGitHubApi(api: string): boolean {
+  try {
+    return new URL(api).origin === new URL(API).origin;
+  } catch {
+    return false;
+  }
+}
 
 /** The most lines of one file's patch handed to the model. */
 export const MAX_PATCH_LINES = 100;
@@ -58,7 +69,7 @@ export async function github(ctx: Ctx, url: string, api = API): Promise<GitHub |
   if (!at) return undefined;
   const http = ctx.services?.http;
   if (!http) throw new Error("this strut server gives a step no http, so stadeum/code-graph cannot read GitHub");
-  const token = await ctx.services?.secrets?.git?.(url);
+  const token = isGitHubApi(api) ? await ctx.services?.secrets?.git?.(url) : undefined;
   const base = `${api.replace(/\/+$/, "")}/repos/${at.owner}/${at.repo}`;
   return {
     ...at,

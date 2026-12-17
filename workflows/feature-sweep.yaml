@@ -6,7 +6,8 @@ input:
 params:
   # The most changes one run reads: the rest wait for the next run.
   max_changes: 50
-  # GitHub's REST API.
+  # GitHub's REST API. The run's token is sent only to this address: set
+  # to any other, it is read with none.
   api: https://api.github.com
 steps:
   - id: changes

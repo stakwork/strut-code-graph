@@ -25,7 +25,7 @@ export default defineStep({
   effect: "write",
   input: z.object({
     url: z.string().describe("The repository's url, as its Repository node holds it"),
-    api: z.string().optional().describe(`GitHub's REST API address (default ${API})`),
+    api: z.string().optional().describe(`GitHub's REST API address (default ${API}). The run's token is sent to that one only: another address is read with none`),
     max_changes: z.number().int().positive().optional().describe("The most changes one run reads (default 50)"),
   }),
   output: z.object({

@@ -28,7 +28,7 @@ import { KINDS, LINKS, TYPES, codeId, filesIn, globRe, parsedSize, pending as pe
 import { DESCRIBED, asks, estimate, next, promptFor, windows } from "./steps/_describe.ts";
 import { conceptName, textOf } from "./steps/_document.ts";
 import { SKIP, advance, bareName, changePromptFor, decisionOf, featureName, firstLists, idsOf, importances, isRead, listPromptFor, namedIn, sizeOf, stamps, summaryPromptFor, upkeep, withThemes, type Past } from "./steps/_features.ts";
-import { changeText, changesSince, commitText, githubRepo, pullRequestText, type GitHub } from "./steps/_github.ts";
+import { changeText, changesSince, commitText, github as githubApi, githubRepo, isGitHubApi, pullRequestText, type GitHub } from "./steps/_github.ts";
 
 const STRUT = resolve(process.env["STRUT_DIR"] ?? "../strut");
 const HERE = resolve(".");
@@ -757,6 +757,28 @@ describe("what the features sweep reads and writes", () => {
     assert.deepEqual(githubRepo("https://github.com/stakwork/strut.git"), { owner: "stakwork", repo: "strut" });
     assert.equal(githubRepo("https://gitlab.com/acme/app"), undefined);
     assert.equal(githubRepo("file:///tmp/acme/app"), undefined);
+  });
+
+  it("sends the run's token to GitHub's own API only, never to another address", async () => {
+    const sent: Array<[string, string | undefined]> = [];
+    const ctx: Ctx = {
+      services: {
+        http: async (url, opts) => (sent.push([new URL(url).origin, opts?.headers?.["authorization"]]), { status: 200, ok: true, headers: {}, body: {} }),
+        secrets: { get: async () => undefined, git: async () => "person-token" },
+      },
+    };
+    for (const api of [undefined, "https://api.github.com/", "https://api.github.com.evil.test", "http://127.0.0.1:9", "https://evil.test/api.github.com"]) {
+      await (await githubApi(ctx, "https://github.com/acme/app", api))!.get("");
+    }
+    assert.deepEqual(sent, [
+      ["https://api.github.com", "Bearer person-token"],
+      ["https://api.github.com", "Bearer person-token"],
+      ["https://api.github.com.evil.test", undefined],
+      ["http://127.0.0.1:9", undefined],
+      ["https://evil.test", undefined],
+    ]);
+    assert.equal(isGitHubApi("http://api.github.com"), false, "not over plain http");
+    assert.equal(isGitHubApi("not an address"), false);
   });
 
   it("reads the first list's files by the names of the features, whatever a name or a path holds", () => {
@@ -1731,7 +1753,7 @@ describe("features on a strut server", () => {
 
   before(async () => {
     delete process.env["STRUT_API_KEY"];
-    // The person's GitHub token, as strut hands it to a step of a package that says `requires.git`.
+    // The person's GitHub token, as strut hands it to a step of a package that says `requires.git`: never sent to this stand-in, which is not GitHub's own API.
     process.env["GITHUB_TOKEN"] = "stand-in-token";
     server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -1834,7 +1856,7 @@ describe("features on a strut server", () => {
     if (root) await rm(root, { recursive: true, force: true });
   });
 
-  it("installs the switch's workflows and their schedule, and reads pull requests with strut's token for GitHub", async () => {
+  it("installs the switch's workflows and their schedule, and reads pull requests without sending strut's token for GitHub to another address", async () => {
     const { packages } = await (await strut.app.request("/packages")).json();
     const pkg = packages.find((p: any) => p.package === "stadeum/code-graph");
     assert.equal(pkg?.version, "0.8.0");
@@ -1960,7 +1982,7 @@ describe("features on a strut server", () => {
     assert.deepEqual(idx["themes"], ["payments", "cart", "ranking"]);
     const r = (await once("status", "stadeum/code-graph/indexes", {})).repositories.find((x: any) => x.url === SHOP);
     assert.deepEqual({ features: r.features, feature_count: r.feature_count, swept: r.swept, changes_left: r.changes_left }, { features: true, feature_count: 2, swept: idx["swept"], changes_left: undefined });
-    assert.ok(auths.length && auths.every((a) => a === "Bearer stand-in-token"), `the run's token for github.com: ${[...new Set(auths)].join(", ")}`);
+    assert.ok(auths.length && auths.every((a) => a === ""), `the run's token for github.com goes to GitHub's own API only, not this stand-in: ${[...new Set(auths)].join(", ")}`);
     assert.ok(!requests.some((r) => r.includes("/pulls?") && r.includes("page=2")), "one page of pull requests");
     assert.ok(!requests.some((r) => r.startsWith("/repos/acme/shop/pulls/3")), "upkeep is not read");
   });

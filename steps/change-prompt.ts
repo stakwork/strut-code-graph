@@ -15,7 +15,7 @@ export default defineStep({
     url: z.string().describe("The repository's url"),
     change: z.any().describe("One of `changes`' changes"),
     instructions: z.string().optional().describe("What the model is told about sorting a change: the `Sorting Changes` Concept's text"),
-    api: z.string().optional().describe(`GitHub's REST API address (default ${API})`),
+    api: z.string().optional().describe(`GitHub's REST API address (default ${API}). The run's token is sent to that one only: another address is read with none`),
     skip: z.array(z.string()).optional().describe("Patterns of upkeep titles, case-blind (default stakgraph's: ^bump, ^chore:, dependabot, ^docs:, typo, ^ci:)"),
   }),
   output: z.object({

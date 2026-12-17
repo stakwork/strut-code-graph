@@ -11,7 +11,8 @@ params:
   model: sonnet
   # Upkeep, passed by with no model call: a title that matches one, case-blind.
   skip: ["^bump", "^chore:", "dependabot", "^docs:", "typo", "^ci:"]
-  # GitHub's REST API.
+  # GitHub's REST API. The run's token is sent only to this address: set
+  # to any other, it is read with none.
   api: https://api.github.com
 steps:
   # How a change is sorted: a Concept, so it is changed with no release. It

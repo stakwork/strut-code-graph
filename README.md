@@ -408,7 +408,10 @@ them, as the person):
 - **GitHub**, for `features`: `requires.git: true` in `strut.yaml` hands
   its steps the run's token for a repository's host, the person's own
   GitHub token. A public repository is read without one, within GitHub's
-  60 requests an hour. A repository on another host is passed by.
+  60 requests an hour. A repository on another host is passed by. The
+  token goes to `https://api.github.com` only: the `api` param of
+  `feature-sweep` and `feature-change`, which the tests point at a stand-in,
+  is read with no token at any other address.
 
 ## Tests
 
